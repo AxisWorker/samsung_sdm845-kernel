@@ -21,227 +21,171 @@ jobs:
       ARCH: arm64
       KERNEL_REPO: https://github.com/Andrey0800770/samsung_sdm845-kernel
       RESUKISU_REPO: https://github.com/ReSukiSU/ReSukiSU
-      CLANG_VERSION: "20"
 
     steps:
-      - name: Instalar dependências
+      - name: Instalar dependencias
         run: |
           sudo apt-get update -y
           sudo apt-get install -y \
             git make bc bison flex libssl-dev libelf-dev \
             python3 python3-pip zip unzip curl wget \
-            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-            ccache cpio kmod
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            binutils-aarch64-linux-gnu ccache cpio
 
-      - name: Baixar ZyC Clang
+      - name: Baixar ZyC Clang 20
         run: |
           mkdir -p $HOME/clang
-          ZYC_URL=$(curl -s https://api.github.com/repos/ZyCromerZ/Clang/releases/latest \
-            | grep browser_download_url \
-            | grep "Clang-${{ env.CLANG_VERSION }}" \
-            | grep ".tar.gz" \
-            | head -1 \
-            | cut -d '"' -f 4)
+          RELEASE_JSON=$(curl -s https://api.github.com/repos/ZyCromerZ/Clang/releases)
+          ZYC_URL=$(echo "$RELEASE_JSON" | python3 -c "
+          import sys, json
+          data = json.load(sys.stdin)
+          for r in data:
+              for a in r.get('assets', []):
+                  name = a['name']
+                  if 'Clang-20' in name and name.endswith('.tar.gz'):
+                      print(a['browser_download_url'])
+                      sys.exit()
+          ")
           if [ -z "$ZYC_URL" ]; then
-            echo "ZyC Clang ${{ env.CLANG_VERSION }} não encontrado, usando LLVM do apt"
-            sudo apt-get install -y clang-14 lld-14
-            ln -sf $(which clang-14) $HOME/clang/clang
-            ln -sf $(which ld.lld-14) $HOME/clang/ld.lld
+            echo "ZyC Clang nao encontrado, usando clang do apt"
+            sudo apt-get install -y clang lld llvm
           else
+            echo "Baixando: $ZYC_URL"
             wget -q "$ZYC_URL" -O /tmp/clang.tar.gz
             tar -xzf /tmp/clang.tar.gz -C $HOME/clang --strip-components=1
+            echo "$HOME/clang/bin" >> $GITHUB_PATH
           fi
-          echo "$HOME/clang/bin" >> $GITHUB_PATH
-          echo "CLANG_DIR=$HOME/clang" >> $GITHUB_ENV
 
       - name: Clonar kernel source
         run: |
           git clone --depth=1 \
-            -b ${{ github.event.inputs.KERNEL_BRANCH }} \
+            -b "${{ github.event.inputs.KERNEL_BRANCH }}" \
             ${{ env.KERNEL_REPO }} \
             kernel_source
-          echo "KERNEL_DIR=$GITHUB_WORKSPACE/kernel_source" >> $GITHUB_ENV
 
-      - name: Clonar ReSukiSU e integrar no kernel
+      - name: Integrar ReSukiSU no kernel
         run: |
           cd kernel_source
-
-          # Clona o ReSukiSU
           git clone --depth=1 \
-            -b ${{ github.event.inputs.RESUKISU_BRANCH }} \
+            -b "${{ github.event.inputs.RESUKISU_BRANCH }}" \
             ${{ env.RESUKISU_REPO }} \
-            ReSukiSU_src
+            /tmp/ReSukiSU_src
 
-          # Copia os arquivos do kernel patch do ReSukiSU
-          if [ -d "ReSukiSU_src/kernel" ]; then
-            cp -r ReSukiSU_src/kernel/* drivers/
-            echo "✅ Arquivos do ReSukiSU copiados para drivers/"
+          if [ -d "/tmp/ReSukiSU_src/kernel" ]; then
+            cp -r /tmp/ReSukiSU_src/kernel/* drivers/
+            echo "ReSukiSU copiado para drivers/"
           else
-            echo "❌ Diretório kernel/ não encontrado no ReSukiSU"
-            ls ReSukiSU_src/
+            echo "ERRO: diretorio kernel/ nao encontrado"
+            ls /tmp/ReSukiSU_src/
             exit 1
           fi
 
-          # Habilita CONFIG_KSU no defconfig
           DEFCONFIG_PATH=arch/arm64/configs/${{ env.DEFCONFIG }}
           if grep -q "CONFIG_KSU" "$DEFCONFIG_PATH"; then
             sed -i 's/# CONFIG_KSU is not set/CONFIG_KSU=y/' "$DEFCONFIG_PATH"
             sed -i 's/CONFIG_KSU=n/CONFIG_KSU=y/' "$DEFCONFIG_PATH"
-            echo "✅ CONFIG_KSU atualizado no defconfig"
           else
             echo "CONFIG_KSU=y" >> "$DEFCONFIG_PATH"
-            echo "✅ CONFIG_KSU adicionado ao defconfig"
           fi
-
-          # Aplica o patch de integração do ReSukiSU no Makefile principal do kernel
-          if [ -f "ReSukiSU_src/kernel/Makefile" ]; then
-            # Verifica se o subdir já está listado
-            if ! grep -q "resukisu" drivers/Makefile 2>/dev/null; then
-              echo 'obj-$(CONFIG_KSU) += resukisu/' >> drivers/Makefile
-              echo "✅ Subdir resukisu adicionado em drivers/Makefile"
-            fi
-          fi
-
-          rm -rf ReSukiSU_src
-          echo "✅ ReSukiSU integrado com sucesso"
-
-      - name: Configurar variáveis de compilação
-        run: |
-          if [ -d "$HOME/clang/bin" ]; then
-            CLANG_TRIPLE="aarch64-linux-gnu-"
-            CC="$HOME/clang/bin/clang"
-            CROSS_COMPILE="aarch64-linux-gnu-"
-            CROSS_COMPILE_ARM32="arm-linux-gnueabi-"
-            LD="$HOME/clang/bin/ld.lld"
-          else
-            CC="clang-14"
-            CLANG_TRIPLE="aarch64-linux-gnu-"
-            CROSS_COMPILE="aarch64-linux-gnu-"
-            CROSS_COMPILE_ARM32="arm-linux-gnueabi-"
-            LD="ld.lld-14"
-          fi
-
-          echo "CC=$CC" >> $GITHUB_ENV
-          echo "CLANG_TRIPLE=$CLANG_TRIPLE" >> $GITHUB_ENV
-          echo "CROSS_COMPILE=$CROSS_COMPILE" >> $GITHUB_ENV
-          echo "CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32" >> $GITHUB_ENV
-          echo "LD=$LD" >> $GITHUB_ENV
+          echo "CONFIG_KSU habilitado no defconfig"
 
       - name: Compilar kernel
         run: |
           cd kernel_source
+          CLANG_BIN=""
+          if [ -f "$HOME/clang/bin/clang" ]; then
+            CLANG_BIN="$HOME/clang/bin/"
+          fi
 
           BUILD_FLAGS=(
-            ARCH=${{ env.ARCH }}
-            CC=${{ env.CC }}
-            CLANG_TRIPLE=${{ env.CLANG_TRIPLE }}
-            CROSS_COMPILE=${{ env.CROSS_COMPILE }}
-            CROSS_COMPILE_ARM32=${{ env.CROSS_COMPILE_ARM32 }}
-            LD=${{ env.LD }}
-            AR=llvm-ar
-            NM=llvm-nm
-            OBJCOPY=llvm-objcopy
-            OBJDUMP=llvm-objdump
-            STRIP=llvm-strip
+            ARCH=arm64
+            CC="${CLANG_BIN}clang"
+            CLANG_TRIPLE="aarch64-linux-gnu-"
+            CROSS_COMPILE="aarch64-linux-gnu-"
+            CROSS_COMPILE_ARM32="arm-linux-gnueabi-"
+            LD="${CLANG_BIN}ld.lld"
+            AR="${CLANG_BIN}llvm-ar"
+            NM="${CLANG_BIN}llvm-nm"
+            OBJCOPY="${CLANG_BIN}llvm-objcopy"
+            OBJDUMP="${CLANG_BIN}llvm-objdump"
+            STRIP="${CLANG_BIN}llvm-strip"
           )
 
-          # Gera .config a partir do defconfig
           make "${BUILD_FLAGS[@]}" ${{ env.DEFCONFIG }}
-
-          # Compila com todos os cores disponíveis
           make "${BUILD_FLAGS[@]}" -j$(nproc) 2>&1 | tee build.log
 
-          # Verifica se o Image.gz-dtb foi gerado
           if [ -f "arch/arm64/boot/Image.gz-dtb" ]; then
-            echo "✅ Kernel compilado com sucesso!"
             echo "KERNEL_IMAGE=arch/arm64/boot/Image.gz-dtb" >> $GITHUB_ENV
+            echo "Kernel compilado: Image.gz-dtb"
           elif [ -f "arch/arm64/boot/Image.gz" ]; then
-            echo "✅ Image.gz encontrado"
             echo "KERNEL_IMAGE=arch/arm64/boot/Image.gz" >> $GITHUB_ENV
+            echo "Kernel compilado: Image.gz"
           else
-            echo "❌ Compilação falhou. Últimas 50 linhas do log:"
-            tail -50 build.log
+            echo "ERRO: kernel nao foi gerado"
+            tail -80 build.log
             exit 1
           fi
 
-      - name: Montar AnyKernel3 zip
+      - name: Empacotar com AnyKernel3
         run: |
-          # Clona o AnyKernel3 para empacotar o kernel
-          git clone --depth=1 \
-            https://github.com/osm0sis/AnyKernel3 \
-            AnyKernel3
-
-          # Copia o kernel compilado
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 AnyKernel3
           cp kernel_source/${{ env.KERNEL_IMAGE }} AnyKernel3/
 
-          # Configura o AnyKernel3 para o G9600
-          cat > AnyKernel3/anykernel.sh << 'EOF'
-# AnyKernel3 - G9600 ReSukiSU Kernel
-# by osm0sis @ xda-developers
+          python3 - << 'PYEOF'
+          content = """# AnyKernel3 for SM-G9600 (starqltechn)
+          properties() { '
+          kernel.string=ReSukiSU Kernel for SM-G9600
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=starqltechn
+          device.name2=SM-G9600
+          supported.versions=
+          supported.patchlevels=
+          '; }
+          block=/dev/block/platform/soc/1d84000.ufshc/by-name/boot;
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          . tools/ak3-core.sh;
+          split_boot;
+          flash_boot;
+          """
+          with open("AnyKernel3/anykernel.sh", "w") as f:
+              f.write(content)
+          print("anykernel.sh gerado")
+          PYEOF
 
-properties() { '
-kernel.string=ReSukiSU Kernel for SM-G9600 (starqltechn)
-do.devicecheck=1
-do.modules=0
-do.systemless=1
-do.cleanup=1
-do.cleanuponabort=0
-device.name1=starqltechn
-device.name2=SM-G9600
-supported.versions=
-supported.patchlevels=
-'; }
-
-block=/dev/block/platform/soc/1d84000.ufshc/by-name/boot;
-is_slot_device=0;
-ramdisk_compression=auto;
-
-. tools/ak3-core.sh;
-
-split_boot;
-flash_boot;
-EOF
-
-          # Gera o zip final
+          ZIP_NAME="ReSukiSU-G9600-$(date +%Y%m%d-%H%M).zip"
           cd AnyKernel3
-          ZIP_NAME="ReSukiSU-G9600-starqltechn-$(date +%Y%m%d-%H%M).zip"
-          zip -r9 "../$ZIP_NAME" . -x '*.git*' README.md *placeholder
+          zip -r9 "../$ZIP_NAME" . -x '*.git*' README.md '*placeholder*'
           cd ..
-
           echo "ZIP_NAME=$ZIP_NAME" >> $GITHUB_ENV
-          echo "✅ ZIP criado: $ZIP_NAME"
+          echo "ZIP criado: $ZIP_NAME"
 
-      - name: Upload do ZIP como artifact
+      - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: ReSukiSU-G9600-${{ github.run_number }}
           path: ${{ env.ZIP_NAME }}
           retention-days: 7
 
-      - name: Criar Release no GitHub
+      - name: Criar Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: resukisu-g9600-${{ github.run_number }}
           name: "ReSukiSU Kernel - G9600 (Build #${{ github.run_number }})"
           body: |
             ## ReSukiSU Kernel para SM-G9600 (starqltechn)
-
-            **Kernel base:** `${{ github.event.inputs.KERNEL_BRANCH }}`
-            **ReSukiSU:** `${{ github.event.inputs.RESUKISU_BRANCH }}`
-            **Build:** #${{ github.run_number }}
+            **Kernel base:** ${{ github.event.inputs.KERNEL_BRANCH }}
+            **ReSukiSU:** ${{ github.event.inputs.RESUKISU_BRANCH }}
 
             ### Como instalar
-            1. Faça backup do `boot.img` atual no TWRP
-            2. Abra o TWRP
-            3. Flash do ZIP (sem Magisk ou patch aplicado antes)
-            4. Reboot to System
-            5. Instale o manager do ReSukiSU/SukiSU
-
-            ### ⚠️ Aviso
-            - Somente para **SM-G9600** (starqltechn)
-            - Não instale em Exynos
+            1. Backup do boot.img no TWRP
+            2. Flash do ZIP via TWRP (sem Magisk antes)
+            3. Reboot to System
+            4. Instale o manager do SukiSU
           files: ${{ env.ZIP_NAME }}
-          draft: false
-          prerelease: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
