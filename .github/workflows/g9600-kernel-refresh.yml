@@ -21,7 +21,6 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update
           sudo apt-get install -y bc bison flex libssl-dev libelf-dev cpio device-tree-compiler
 
       - name: Check out pinned kernel source
