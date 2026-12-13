@@ -13,6 +13,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
+      - name: Check out integration patch
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: patches
+          filter: blob:none
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -33,10 +39,27 @@ jobs:
           tar -xzf clang.tar.gz -C clang
           echo "$GITHUB_WORKSPACE/clang/bin" >> "$GITHUB_PATH"
 
-      - name: Build S9 Snapdragon baseline
+      - name: Integrate pinned KernelSU Next legacy
+        run: |
+          git clone --filter=blob:none --branch legacy \
+            https://github.com/KernelSU-Next/KernelSU-Next.git kernel/KernelSU-Next
+          git -C kernel/KernelSU-Next checkout --detach e5f5ec998de88b9fc43c62cff8f7ae12d3f4800a
+          ln -s ../KernelSU-Next/kernel kernel/drivers/kernelsu
+          printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> kernel/drivers/Makefile
+          printf '\nsource "drivers/kernelsu/Kconfig"\n' >> kernel/drivers/Kconfig
+          git -C kernel apply --check ../patches/g9600-ksunext-manual-hooks.patch
+          git -C kernel apply ../patches/g9600-ksunext-manual-hooks.patch
+          cat >> kernel/arch/arm64/configs/starqlte_chn_open_defconfig <<'EOF'
+          CONFIG_KSU=y
+          CONFIG_KSU_MANUAL_HOOK=y
+          EOF
+
+      - name: Build S9 Snapdragon with KernelSU Next
         working-directory: kernel
         run: |
           make ARCH=arm64 CC=clang LLVM=1 O=out starqlte_chn_open_defconfig
+          grep -qx 'CONFIG_KSU=y' out/.config
+          grep -qx 'CONFIG_KSU_MANUAL_HOOK=y' out/.config
           make ARCH=arm64 CC=clang LLVM=1 O=out -j"$(nproc)" Image.gz-dtb
           test -s out/arch/arm64/boot/Image.gz-dtb
 
@@ -44,7 +67,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: g9600-baseline-image
+          name: g9600-ksunext-image-for-inspection
           path: kernel/out/arch/arm64/boot/Image.gz-dtb
           retention-days: 7
 
