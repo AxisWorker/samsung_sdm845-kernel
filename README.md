@@ -1,6 +1,6 @@
 # Sydrava Kernel
 
-![Sydrava mark](logo.svg)
+![Sydrava icon](sydravaicon.svg)
 
 Sydrava is a custom kernel project for the Snapdragon Samsung Galaxy S9 **SM-G9600**. The first target is an Android 16 GSI using the device's compatible vendor base. This is a development preview, not a release.
 
