@@ -45,6 +45,9 @@ jobs:
           git -C kernel apply ../patches/skater-cmdline-build-fix.patch
           git -C kernel apply --check ../patches/restore-frequency-limits.patch
           git -C kernel apply ../patches/restore-frequency-limits.patch
+          git -C kernel apply --check ../patches/g9600-kernel-link-fixes.patch
+          git -C kernel apply ../patches/g9600-kernel-link-fixes.patch
+          cp kernel/drivers/kperfmon/ologk.h kernel/include/linux/ologk.h
           git clone --filter=blob:none --branch legacy \
             https://github.com/KernelSU-Next/KernelSU-Next.git kernel/KernelSU-Next
           git -C kernel/KernelSU-Next checkout --detach e5f5ec998de88b9fc43c62cff8f7ae12d3f4800a
