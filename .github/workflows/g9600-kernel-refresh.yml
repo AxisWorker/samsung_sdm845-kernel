@@ -1,0 +1,50 @@
+name: G9600 kernel baseline
+
+on:
+  push:
+    branches:
+      - g9600-kernel-refresh
+    paths:
+      - .github/workflows/g9600-kernel-refresh.yml
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev cpio device-tree-compiler
+
+      - name: Check out pinned kernel source
+        run: |
+          git clone --filter=blob:none https://github.com/TheSkater187/samsung_sdm845-kernel.git kernel
+          git -C kernel checkout --detach 7ca3bc0efea4ab226f0cad6f8e684243a8e7eb19
+          test -f kernel/arch/arm64/configs/starqlte_chn_open_defconfig
+
+      - name: Install pinned Google Clang
+        run: |
+          mkdir clang
+          curl --fail --location --retry 3 \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/8b6826407e25a197d7cf7ceacab0bf67c11173de/clang-r596125.tar.gz \
+            -o clang.tar.gz
+          tar -xzf clang.tar.gz -C clang
+          echo "$GITHUB_WORKSPACE/clang/bin" >> "$GITHUB_PATH"
+
+      - name: Build S9 Snapdragon baseline
+        working-directory: kernel
+        run: |
+          make ARCH=arm64 CC=clang LLVM=1 O=out starqlte_chn_open_defconfig
+          make ARCH=arm64 CC=clang LLVM=1 O=out -j"$(nproc)" Image.gz-dtb
+          test -s out/arch/arm64/boot/Image.gz-dtb
+
+      - name: Upload unflashable build result for inspection
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g9600-baseline-image
+          path: kernel/out/arch/arm64/boot/Image.gz-dtb
+          retention-days: 7
+
