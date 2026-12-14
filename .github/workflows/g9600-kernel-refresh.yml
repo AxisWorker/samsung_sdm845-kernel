@@ -55,6 +55,10 @@ jobs:
           printf '\nsource "drivers/kernelsu/Kconfig"\n' >> kernel/drivers/Kconfig
           git -C kernel apply --check ../patches/g9600-ksunext-manual-hooks.patch
           git -C kernel apply ../patches/g9600-ksunext-manual-hooks.patch
+          sed -i 's/^CONFIG_LOCALVERSION=""$/CONFIG_LOCALVERSION="-Sydrava"/' \
+            kernel/arch/arm64/configs/starqlte_chn_open_defconfig
+          grep -qx 'CONFIG_LOCALVERSION="-Sydrava"' \
+            kernel/arch/arm64/configs/starqlte_chn_open_defconfig
           cat >> kernel/arch/arm64/configs/starqlte_chn_open_defconfig <<'EOF'
           CONFIG_KSU=y
           CONFIG_KSU_MANUAL_HOOK=y
@@ -66,14 +70,17 @@ jobs:
           make ARCH=arm64 CC=clang LLVM=1 O=out starqlte_chn_open_defconfig
           grep -qx 'CONFIG_KSU=y' out/.config
           grep -qx 'CONFIG_KSU_MANUAL_HOOK=y' out/.config
+          make ARCH=arm64 CC=clang LLVM=1 O=out headers_install
+          test -f out/usr/include/linux/unistd.h
           make ARCH=arm64 CC=clang LLVM=1 O=out -j"$(nproc)" Image.gz-dtb
+          test -s out/drivers/kernelsu/preinit/blob.o
           test -s out/arch/arm64/boot/Image.gz-dtb
 
       - name: Upload unflashable build result for inspection
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: g9600-ksunext-image-for-inspection
+          name: g9600-ksunext-v2-image-for-inspection
           path: kernel/out/arch/arm64/boot/Image.gz-dtb
           retention-days: 7
 
@@ -102,18 +109,18 @@ jobs:
           PY
           cp kernel/out/arch/arm64/boot/Image.gz-dtb anykernel/Image.gz-dtb
           cd anykernel
-          zip -q -r ../Sydrava-SM-G9600-KSUNext-UNTESTED.zip . -x '.git/*'
+          zip -q -r ../Sydrava-SM-G9600-KSUNext-v2-UNTESTED.zip . -x '.git/*'
           cd ..
-          unzip -t Sydrava-SM-G9600-KSUNext-UNTESTED.zip | tail -n 1
-          unzip -Z1 Sydrava-SM-G9600-KSUNext-UNTESTED.zip | grep -qx 'Image.gz-dtb'
-          sha256sum Sydrava-SM-G9600-KSUNext-UNTESTED.zip > Sydrava-SM-G9600-KSUNext-UNTESTED.zip.sha256
+          unzip -t Sydrava-SM-G9600-KSUNext-v2-UNTESTED.zip | tail -n 1
+          unzip -Z1 Sydrava-SM-G9600-KSUNext-v2-UNTESTED.zip | grep -qx 'Image.gz-dtb'
+          sha256sum Sydrava-SM-G9600-KSUNext-v2-UNTESTED.zip > Sydrava-SM-G9600-KSUNext-v2-UNTESTED.zip.sha256
 
       - name: Upload untested TWRP ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: sydrava-sm-g9600-ksunext-untested
+          name: sydrava-sm-g9600-ksunext-v2-untested
           path: |
-            Sydrava-SM-G9600-KSUNext-UNTESTED.zip
-            Sydrava-SM-G9600-KSUNext-UNTESTED.zip.sha256
+            Sydrava-SM-G9600-KSUNext-v2-UNTESTED.zip
+            Sydrava-SM-G9600-KSUNext-v2-UNTESTED.zip.sha256
           retention-days: 14
 
