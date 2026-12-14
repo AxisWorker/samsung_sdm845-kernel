@@ -4,7 +4,7 @@
 
 Sydrava is a custom kernel project for the Snapdragon Samsung Galaxy S9 **SM-G9600**. The first target is an Android 16 GSI using the device's compatible vendor base. This is a development preview, not a release.
 
-> **Untested TWRP test ZIP available.** This is a development build, not a release. Boot, radio, recovery, root, and GSI compatibility have not been validated on a device.
+> **Do not install the v1 test ZIP.** A user on LunarisOS 3.14 / Android 16 reported a slow, sluggish boot and KernelSU-Next showing `Unsupported | Not integrated`. A corrected build is in progress; no release has passed device validation.
 
 ## Scope
 
@@ -17,7 +17,7 @@ Android 10–17 support, the original KernelSU manager, KowSU, and any particula
 
 ## Development status
 
-The [draft pull request](https://github.com/AxisWorker/samsung_sdm845-kernel/pull/1) contains the reproducible build workflow and integration patches. CI built an `Image.gz-dtb` and packaged it in an [untested TWRP ZIP](https://github.com/AxisWorker/samsung_sdm845-kernel/actions/runs/49193426235/artifacts/16709072759). The artifact includes a SHA-256 file. The raw image is for inspection, and neither image nor ZIP has passed a device boot test. SuSFS is not yet integrated in this build.
+The [draft pull request](https://github.com/AxisWorker/samsung_sdm845-kernel/pull/1) contains the reproducible build workflow and integration patches. CI built an `Image.gz-dtb` and packaged a v1 test ZIP. The user reported a slow, sluggish boot and missing KernelSU-Next integration on LunarisOS 3.14. That ZIP is withdrawn from testing; the linked artifact remains only for debugging. The next build adds the KernelSU preinit runner and an explicit `-Sydrava` version marker. SuSFS is not yet integrated.
 
 ## Before a release
 
