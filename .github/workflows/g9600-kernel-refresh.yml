@@ -77,3 +77,43 @@ jobs:
           path: kernel/out/arch/arm64/boot/Image.gz-dtb
           retention-days: 7
 
+      - name: Package TWRP test ZIP
+        run: |
+          git clone --filter=blob:none --branch anykernel \
+            https://github.com/Andrey0800770/kernel-build.git anykernel
+          git -C anykernel checkout --detach df05854e791ebcd674addd982b1edb3b09f38915
+          python3 - <<'PY'
+          from pathlib import Path
+
+          script = Path('anykernel/anykernel.sh')
+          content = script.read_text()
+          changes = {
+              'kernel.string=Samsung Galaxy S9+/S9/N9 Kernel By Andrey': 'kernel.string=Sydrava Kernel for Samsung Galaxy S9 SM-G9600',
+              'do.devicecheck=0': 'do.devicecheck=1',
+              'device.name1=': 'device.name1=starqltechn',
+              'device.name2=': 'device.name2=starqlte',
+              'device.name3=': 'device.name3=starqlte_chn',
+          }
+          for old, new in changes.items():
+              if content.count(old) != 1:
+                  raise SystemExit(f'Expected exactly one {old!r} in AnyKernel script')
+              content = content.replace(old, new, 1)
+          script.write_text(content)
+          PY
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb anykernel/Image.gz-dtb
+          cd anykernel
+          zip -q -r ../Sydrava-SM-G9600-KSUNext-UNTESTED.zip . -x '.git/*'
+          cd ..
+          unzip -t Sydrava-SM-G9600-KSUNext-UNTESTED.zip | tail -n 1
+          unzip -Z1 Sydrava-SM-G9600-KSUNext-UNTESTED.zip | grep -qx 'Image.gz-dtb'
+          sha256sum Sydrava-SM-G9600-KSUNext-UNTESTED.zip > Sydrava-SM-G9600-KSUNext-UNTESTED.zip.sha256
+
+      - name: Upload untested TWRP ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: sydrava-sm-g9600-ksunext-untested
+          path: |
+            Sydrava-SM-G9600-KSUNext-UNTESTED.zip
+            Sydrava-SM-G9600-KSUNext-UNTESTED.zip.sha256
+          retention-days: 14
+
