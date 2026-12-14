@@ -4,7 +4,7 @@
 
 Sydrava is a custom kernel project for the Snapdragon Samsung Galaxy S9 **SM-G9600**. The first target is an Android 16 GSI using the device's compatible vendor base. This is a development preview, not a release.
 
-> **No flashable build is available. Do not flash CI artifacts.** The current build is still being debugged, and boot, radio, recovery, root, and GSI compatibility have not been validated on a device.
+> **Untested TWRP test ZIP available.** This is a development build, not a release. Boot, radio, recovery, root, and GSI compatibility have not been validated on a device.
 
 ## Scope
 
@@ -17,11 +17,11 @@ Android 10–17 support, the original KernelSU manager, KowSU, and any particula
 
 ## Development status
 
-The [draft pull request](https://github.com/AxisWorker/samsung_sdm845-kernel/pull/1) contains the reproducible build workflow and integration patches. CI has exposed source and link errors; a successful image build and device boot are still required. The raw `Image.gz-dtb` produced by CI, when available, is an inspection artifact rather than an install package.
+The [draft pull request](https://github.com/AxisWorker/samsung_sdm845-kernel/pull/1) contains the reproducible build workflow and integration patches. CI built an `Image.gz-dtb` and packaged it in an [untested TWRP ZIP](https://github.com/AxisWorker/samsung_sdm845-kernel/actions/runs/49193426235/artifacts/16709072759). The artifact includes a SHA-256 file. The raw image is for inspection, and neither image nor ZIP has passed a device boot test. SuSFS is not yet integrated in this build.
 
 ## Before a release
 
-The release page and XDA thread will include a verified download, SHA-256 checksum, supported firmware/vendor and ROM matrix, installation and rollback steps, changelog, source revision, and device test results. Until those exist, there are no installation instructions.
+The release page and XDA thread will include a verified download, SHA-256 checksum, supported firmware/vendor and ROM matrix, installation and rollback steps, changelog, source revision, and device test results. Before testing the development ZIP, back up the current boot partition in TWRP and keep a way to restore it. The user reports an Android 16 GSI is installed, but its exact image and runtime compatibility are not yet verified.
 
 ## Credits and source
 
