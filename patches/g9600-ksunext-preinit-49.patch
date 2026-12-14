@@ -1,0 +1,27 @@
+diff --git a/kernel/preinit/runner/nolibc/nolibc.h b/kernel/preinit/runner/nolibc/nolibc.h
+--- a/kernel/preinit/runner/nolibc/nolibc.h
++++ b/kernel/preinit/runner/nolibc/nolibc.h
+@@ -108,6 +108,5 @@
+ #include "sys/sysmacros.h"
+ #include "sys/time.h"
+-#include "sys/timerfd.h"
+ #include "sys/utsname.h"
+ #include "sys/wait.h"
+ #include "ctype.h"
+diff --git a/kernel/preinit/runner/nolibc/time.h b/kernel/preinit/runner/nolibc/time.h
+--- a/kernel/preinit/runner/nolibc/time.h
++++ b/kernel/preinit/runner/nolibc/time.h
+@@ -17,6 +17,12 @@
+ #include <linux/signal.h>
+ #include <linux/time.h>
+ 
++/* Linux 4.9 UAPI predates timespec64; nolibc still parses these helpers. */
++struct __kernel_timespec {
++	long long tv_sec;
++	long long tv_nsec;
++};
++
+ static __inline__
+ void __nolibc_timespec_user_to_kernel(const struct timespec *ts, struct __kernel_timespec *kts)
+ {
+
