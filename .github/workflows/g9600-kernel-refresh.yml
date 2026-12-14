@@ -50,6 +50,8 @@ jobs:
           git clone --filter=blob:none --branch legacy \
             https://github.com/KernelSU-Next/KernelSU-Next.git kernel/KernelSU-Next
           git -C kernel/KernelSU-Next checkout --detach e5f5ec998de88b9fc43c62cff8f7ae12d3f4800a
+          git -C kernel/KernelSU-Next apply --check ../../patches/g9600-ksunext-preinit-49.patch
+          git -C kernel/KernelSU-Next apply ../../patches/g9600-ksunext-preinit-49.patch
           ln -s ../KernelSU-Next/kernel kernel/drivers/kernelsu
           printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> kernel/drivers/Makefile
           printf '\nsource "drivers/kernelsu/Kconfig"\n' >> kernel/drivers/Kconfig
