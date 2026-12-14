@@ -52,6 +52,8 @@ jobs:
           git -C kernel/KernelSU-Next checkout --detach e5f5ec998de88b9fc43c62cff8f7ae12d3f4800a
           git -C kernel/KernelSU-Next apply --check ../../patches/g9600-ksunext-preinit-49.patch
           git -C kernel/KernelSU-Next apply ../../patches/g9600-ksunext-preinit-49.patch
+          git -C kernel/KernelSU-Next apply --check ../../patches/g9600-ksunext-uapi5-compat.patch
+          git -C kernel/KernelSU-Next apply ../../patches/g9600-ksunext-uapi5-compat.patch
           ln -s ../KernelSU-Next/kernel kernel/drivers/kernelsu
           printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> kernel/drivers/Makefile
           printf '\nsource "drivers/kernelsu/Kconfig"\n' >> kernel/drivers/Kconfig
@@ -82,7 +84,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: g9600-ksunext-v2-image-for-inspection
+          name: g9600-ksunext-v3-image-for-inspection
           path: kernel/out/arch/arm64/boot/Image.gz-dtb
           retention-days: 7
 
@@ -111,18 +113,18 @@ jobs:
           PY
           cp kernel/out/arch/arm64/boot/Image.gz-dtb anykernel/Image.gz-dtb
           cd anykernel
-          zip -q -r ../Sydrava-SM-G9600-KSUNext-v2-UNTESTED.zip . -x '.git/*'
+          zip -q -r ../Sydrava-SM-G9600-KSUNext-v3-UNTESTED.zip . -x '.git/*'
           cd ..
-          unzip -t Sydrava-SM-G9600-KSUNext-v2-UNTESTED.zip | tail -n 1
-          unzip -Z1 Sydrava-SM-G9600-KSUNext-v2-UNTESTED.zip | grep -qx 'Image.gz-dtb'
-          sha256sum Sydrava-SM-G9600-KSUNext-v2-UNTESTED.zip > Sydrava-SM-G9600-KSUNext-v2-UNTESTED.zip.sha256
+          unzip -t Sydrava-SM-G9600-KSUNext-v3-UNTESTED.zip | tail -n 1
+          unzip -Z1 Sydrava-SM-G9600-KSUNext-v3-UNTESTED.zip | grep -qx 'Image.gz-dtb'
+          sha256sum Sydrava-SM-G9600-KSUNext-v3-UNTESTED.zip > Sydrava-SM-G9600-KSUNext-v3-UNTESTED.zip.sha256
 
       - name: Upload untested TWRP ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: sydrava-sm-g9600-ksunext-v2-untested
+          name: sydrava-sm-g9600-ksunext-v3-untested
           path: |
-            Sydrava-SM-G9600-KSUNext-v2-UNTESTED.zip
-            Sydrava-SM-G9600-KSUNext-v2-UNTESTED.zip.sha256
+            Sydrava-SM-G9600-KSUNext-v3-UNTESTED.zip
+            Sydrava-SM-G9600-KSUNext-v3-UNTESTED.zip.sha256
           retention-days: 14
 
