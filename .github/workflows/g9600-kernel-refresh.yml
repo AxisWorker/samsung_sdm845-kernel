@@ -1,0 +1,130 @@
+name: G9600 kernel baseline
+
+on:
+  push:
+    branches:
+      - g9600-kernel-refresh
+    paths:
+      - .github/workflows/g9600-kernel-refresh.yml
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out integration patch
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: patches
+          filter: blob:none
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev cpio device-tree-compiler
+
+      - name: Check out pinned kernel source
+        run: |
+          git clone --filter=blob:none https://github.com/TheSkater187/samsung_sdm845-kernel.git kernel
+          git -C kernel checkout --detach 7ca3bc0efea4ab226f0cad6f8e684243a8e7eb19
+          test -f kernel/arch/arm64/configs/starqlte_chn_open_defconfig
+
+      - name: Install pinned Google Clang
+        run: |
+          mkdir clang
+          curl --fail --location --retry 3 \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/8b6826407e25a197d7cf7ceacab0bf67c11173de/clang-r596125.tar.gz \
+            -o clang.tar.gz
+          tar -xzf clang.tar.gz -C clang
+          echo "$GITHUB_WORKSPACE/clang/bin" >> "$GITHUB_PATH"
+
+      - name: Integrate pinned KernelSU Next legacy
+        run: |
+          git -C kernel apply --check ../patches/skater-cmdline-build-fix.patch
+          git -C kernel apply ../patches/skater-cmdline-build-fix.patch
+          git -C kernel apply --check ../patches/restore-frequency-limits.patch
+          git -C kernel apply ../patches/restore-frequency-limits.patch
+          git -C kernel apply --check ../patches/g9600-kernel-link-fixes.patch
+          git -C kernel apply ../patches/g9600-kernel-link-fixes.patch
+          cp kernel/drivers/kperfmon/ologk.h kernel/include/linux/ologk.h
+          git clone --filter=blob:none --branch legacy \
+            https://github.com/KernelSU-Next/KernelSU-Next.git kernel/KernelSU-Next
+          git -C kernel/KernelSU-Next checkout --detach e5f5ec998de88b9fc43c62cff8f7ae12d3f4800a
+          git -C kernel/KernelSU-Next apply --check ../../patches/g9600-ksunext-preinit-49.patch
+          git -C kernel/KernelSU-Next apply ../../patches/g9600-ksunext-preinit-49.patch
+          git -C kernel/KernelSU-Next apply --check ../../patches/g9600-ksunext-uapi5-compat.patch
+          git -C kernel/KernelSU-Next apply ../../patches/g9600-ksunext-uapi5-compat.patch
+          ln -s ../KernelSU-Next/kernel kernel/drivers/kernelsu
+          printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> kernel/drivers/Makefile
+          printf '\nsource "drivers/kernelsu/Kconfig"\n' >> kernel/drivers/Kconfig
+          git -C kernel apply --check ../patches/g9600-ksunext-manual-hooks.patch
+          git -C kernel apply ../patches/g9600-ksunext-manual-hooks.patch
+          sed -i 's/^CONFIG_LOCALVERSION=""$/CONFIG_LOCALVERSION="-Sydrava"/' \
+            kernel/arch/arm64/configs/starqlte_chn_open_defconfig
+          grep -qx 'CONFIG_LOCALVERSION="-Sydrava"' \
+            kernel/arch/arm64/configs/starqlte_chn_open_defconfig
+          cat >> kernel/arch/arm64/configs/starqlte_chn_open_defconfig <<'EOF'
+          CONFIG_KSU=y
+          CONFIG_KSU_MANUAL_HOOK=y
+          EOF
+
+      - name: Build S9 Snapdragon with KernelSU Next
+        working-directory: kernel
+        run: |
+          make ARCH=arm64 CC=clang LLVM=1 O=out starqlte_chn_open_defconfig
+          grep -qx 'CONFIG_KSU=y' out/.config
+          grep -qx 'CONFIG_KSU_MANUAL_HOOK=y' out/.config
+          make ARCH=arm64 CC=clang LLVM=1 O=out headers_install
+          test -f out/usr/include/linux/unistd.h
+          make ARCH=arm64 CC=clang LLVM=1 O=out -j"$(nproc)" Image.gz-dtb
+          test -s out/drivers/kernelsu/preinit/blob.o
+          test -s out/arch/arm64/boot/Image.gz-dtb
+
+      - name: Upload unflashable build result for inspection
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g9600-ksunext-v3-image-for-inspection
+          path: kernel/out/arch/arm64/boot/Image.gz-dtb
+          retention-days: 7
+
+      - name: Package TWRP test ZIP
+        run: |
+          git clone --filter=blob:none --branch anykernel \
+            https://github.com/Andrey0800770/kernel-build.git anykernel
+          git -C anykernel checkout --detach df05854e791ebcd674addd982b1edb3b09f38915
+          python3 - <<'PY'
+          from pathlib import Path
+
+          script = Path('anykernel/anykernel.sh')
+          content = script.read_text()
+          changes = {
+              'kernel.string=Samsung Galaxy S9+/S9/N9 Kernel By Andrey': 'kernel.string=Sydrava Kernel for Samsung Galaxy S9 SM-G9600',
+              'do.devicecheck=0': 'do.devicecheck=1',
+              'device.name1=': 'device.name1=starqltechn',
+              'device.name2=': 'device.name2=starqlte',
+              'device.name3=': 'device.name3=starqlte_chn',
+          }
+          for old, new in changes.items():
+              if content.count(old) != 1:
+                  raise SystemExit(f'Expected exactly one {old!r} in AnyKernel script')
+              content = content.replace(old, new, 1)
+          script.write_text(content)
+          PY
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb anykernel/Image.gz-dtb
+          cd anykernel
+          zip -q -r ../Sydrava-SM-G9600-KSUNext-v3-UNTESTED.zip . -x '.git/*'
+          cd ..
+          unzip -t Sydrava-SM-G9600-KSUNext-v3-UNTESTED.zip | tail -n 1
+          unzip -Z1 Sydrava-SM-G9600-KSUNext-v3-UNTESTED.zip | grep -qx 'Image.gz-dtb'
+          sha256sum Sydrava-SM-G9600-KSUNext-v3-UNTESTED.zip > Sydrava-SM-G9600-KSUNext-v3-UNTESTED.zip.sha256
+
+      - name: Upload untested TWRP ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: sydrava-sm-g9600-ksunext-v3-untested
+          path: |
+            Sydrava-SM-G9600-KSUNext-v3-UNTESTED.zip
+            Sydrava-SM-G9600-KSUNext-v3-UNTESTED.zip.sha256
+          retention-days: 14
+

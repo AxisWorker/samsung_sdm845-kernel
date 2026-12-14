@@ -1,0 +1,31 @@
+diff --git a/drivers/cpufreq/cpufreq_limit.c b/drivers/cpufreq/cpufreq_limit.c
+index f8eb124..ef56744 100644
+--- a/drivers/cpufreq/cpufreq_limit.c
++++ b/drivers/cpufreq/cpufreq_limit.c
+@@ -470,8 +470,8 @@ struct cpufreq_limit_handle *cpufreq_limit_get(unsigned long min_freq,
+ 		list_add_tail(&handle->node, &cpufreq_limit_requests);
+ 	}
+ 
+-	handle->min = 0;
+-	handle->max = 0;
++	handle->min = min_freq;
++	handle->max = max_freq;
+ 
+ 	curr_time = ktime_get();
+ 	msecs64 = ktime_to_ns(curr_time);
+diff --git a/drivers/devfreq/devfreq.c b/drivers/devfreq/devfreq.c
+index fcedd91..e37b527 100644
+--- a/drivers/devfreq/devfreq.c
++++ b/drivers/devfreq/devfreq.c
+@@ -88,8 +88,8 @@ static void devfreq_set_freq_limits(struct devfreq *devfreq)
+ 			max = devfreq->profile->freq_table[idx];
+ 	}
+ 
+-	devfreq->min_freq = 0;
+-	devfreq->max_freq = 0;
++	devfreq->min_freq = min;
++	devfreq->max_freq = max;
+ }
+ 
+ /**
+
