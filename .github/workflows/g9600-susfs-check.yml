@@ -1,0 +1,33 @@
+name: G9600 SuSFS patch compatibility
+
+on:
+  push:
+    branches:
+      - g9600-kernel-refresh
+    paths:
+      - .github/workflows/g9600-susfs-check.yml
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: patches
+          filter: blob:none
+
+      - name: Fetch pinned sources
+        run: |
+          git clone --filter=blob:none https://github.com/TheSkater187/samsung_sdm845-kernel.git kernel
+          git -C kernel checkout --detach 7ca3bc0efea4ab226f0cad6f8e684243a8e7eb19
+          git clone --filter=blob:none --branch kernel-4.9-v2 https://github.com/wxx9248/susfs4ksu.git susfs
+          git -C susfs checkout --detach 71345ded5af28f55d76ebcdc7a9df9cea56111e1
+
+      - name: Check SuSFS patch against G9600 source
+        run: |
+          git -C kernel apply ../patches/skater-cmdline-build-fix.patch
+          git -C kernel apply ../patches/g9600-kernel-link-fixes.patch
+          git -C kernel apply ../patches/g9600-ksunext-manual-hooks.patch
+          git -C kernel apply --check --verbose ../susfs/kernel_patches/50_add_susfs_in_kernel-4.9.patch
