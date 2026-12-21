@@ -1,6 +1,11 @@
 name: Sydrava REL11 reference ZIP
 
 on:
+  push:
+    branches:
+      - g9600-kernel-refresh
+    paths:
+      - .github/workflows/g9600-rel11-package.yml
   workflow_dispatch:
 
 permissions:
