@@ -22,6 +22,7 @@ jobs:
           git -C kernel checkout --detach e9cd55012b34955d14880e3cacaa5def86b3b097
           test -f kernel/arch/arm64/configs/starqlte_chn_open_defconfig
           sed -i 's/^EXTRAVERSION =.*/EXTRAVERSION = -Rel11-Sydrava/' kernel/Makefile
+          cp kernel/drivers/kperfmon/ologk.h kernel/include/linux/ologk.h
 
       - name: Install REL11 Google Clang
         run: |
