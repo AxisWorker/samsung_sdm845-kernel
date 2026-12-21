@@ -1,0 +1,51 @@
+name: Sydrava REL11 reference build
+
+on:
+  push:
+    branches:
+      - g9600-kernel-refresh
+    paths:
+      - .github/workflows/g9600-rel11-reference.yml
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Install build dependencies
+        run: sudo apt-get install -y bc bison flex libssl-dev libelf-dev cpio device-tree-compiler
+
+      - name: Fetch pinned REL11 source
+        run: |
+          git clone --filter=blob:none --branch ksu+susfs https://github.com/Andrey0800770/samsung_sdm845-kernel.git kernel
+          git -C kernel checkout --detach e9cd55012b34955d14880e3cacaa5def86b3b097
+          test -f kernel/arch/arm64/configs/starqlte_chn_open_defconfig
+          sed -i 's/^EXTRAVERSION =.*/EXTRAVERSION = -Rel11-Sydrava/' kernel/Makefile
+          cp kernel/drivers/kperfmon/ologk.h kernel/include/linux/ologk.h
+
+      - name: Install REL11 Google Clang
+        run: |
+          mkdir clang
+          curl --fail --location --retry 3 \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/167e11df8c330bced88cdf5808f61f41d9eab330/clang-r584948.tar.gz \
+            -o clang.tar.gz
+          tar -xzf clang.tar.gz -C clang
+          echo "$GITHUB_WORKSPACE/clang/bin" >> "$GITHUB_PATH"
+
+      - name: Build SM-G9600 reference image
+        working-directory: kernel
+        run: |
+          make ARCH=arm64 CC=clang LLVM=1 O=out starqlte_chn_open_defconfig
+          grep -qx 'CONFIG_KSU=y' out/.config
+          grep -qx 'CONFIG_KSU_SUSFS=y' out/.config
+          make ARCH=arm64 CC=clang LLVM=1 O=out -j"$(nproc)" Image.gz-dtb
+          test -s out/arch/arm64/boot/Image.gz-dtb
+
+      - name: Upload reference image
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sydrava-rel11-reference-image
+          path: kernel/out/arch/arm64/boot/Image.gz-dtb
+          retention-days: 7
