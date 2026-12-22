@@ -24,3 +24,29 @@ PR #1's patches were assessed against the `main` tree:
 If a future build proves one of these is needed on `main`, add the
 patch file here and apply it in the workflow with `git apply --check`
 first, so a context mismatch fails the build instead of being skipped.
+
+## perflog/ologk header (run #3 link failure)
+
+Run #3 passed the BakaSU manual-hook checker and compiled, then failed
+at the final `vmlinux` link with `undefined symbol: perflog`
+(referenced from `block/genhd.c` `iomon_store` via `ologk(...)` and
+from `drivers/cpufreq/cpufreq.c` `cpufreq_set_policy`).
+
+This is not a missing CONFIG. `perflog()` is defined in
+`drivers/kperfmon/kperfmon.c`, but `drivers/kperfmon/Makefile` only
+builds it inside a full Android tree (it requires
+`../../system/core/liblog/include/log/perflog.h`). Standalone, it
+builds the empty `ologk.o` stub and copies the dummy header
+`drivers/kperfmon/ologk.h` — where `perflog(...)`/`ologk(...)` are
+no-op macros — over `include/linux/ologk.h` as a Makefile-parse side
+effect. The shipped `include/linux/ologk.h` is the real header
+(`ologk(...)` expands to `perflog(...)`, declared `extern`), so if
+the parallel build compiles the call sites before that copy happens,
+the objects reference a `perflog` symbol that nothing defines.
+
+The workflow therefore preinstalls the dummy header before any `make`
+invocation and verifies the no-op macros are in place — the same
+approach as PR #1's "Preinstall REL11 perflog compatibility header
+before parallel build" commit. No source patch is needed; Samsung
+perflog logging is simply compiled out in standalone builds, which is
+what the tree's own Makefile intends outside an Android tree.
