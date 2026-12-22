@@ -1,0 +1,467 @@
+# Zryth Kernel - Galaxy S9 SM-G9600 (starqltechn / sdm845)
+# Workflow corrigido: compila o PRÓPRIO repositório, integra o ReSukiSU
+# (manual hooks, kernel non-GKI 4.9), verifica CONFIG_KSU/zRAM no .config
+# final e nos símbolos do kernel, e empacota um ZIP AnyKernel3 para TWRP.
+#
+# Coloque em: .github/workflows/build-zryth-g9600.yml
+name: Build Zryth Kernel - G9600 (starqltechn)
+
+"on":
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: "Branch do kernel (vazio = branch de onde o workflow foi disparado)"
+        required: false
+        default: ""
+        type: string
+      kernel_name:
+        description: "Nome do kernel (LOCALVERSION, ZIP e instalador)"
+        required: true
+        default: "Zryth"
+        type: string
+      defconfig:
+        description: "Defconfig do SM-G9600/starqltechn"
+        required: true
+        default: "starqlte_chn_open_defconfig"
+        type: string
+      resukisu_ref:
+        description: "Tag/commit do ReSukiSU (vazio = última tag estável do setup.sh)"
+        required: false
+        default: ""
+        type: string
+      create_release:
+        description: "Criar GitHub Release com o ZIP"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zryth-g9600-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ inputs.kernel_name }} (SM-G9600)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      DEVICE: starqltechn
+      MODEL: SM-G9600
+      ARCH: arm64
+      DEFCONFIG: ${{ inputs.defconfig }}
+      KERNEL_NAME: ${{ inputs.kernel_name }}
+      RESUKISU_REF: ${{ inputs.resukisu_ref }}
+      OUT_DIR: out
+
+    steps:
+      - name: Checkout do próprio repositório
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.kernel_branch != '' && inputs.kernel_branch || github.ref }}
+          fetch-depth: 1
+
+      - name: Validar árvore e defconfig
+        run: |
+          set -euo pipefail
+          echo "Kernel: $(head -3 Makefile | tr '\n' ' ')"
+          if [ ! -f "arch/arm64/configs/${DEFCONFIG}" ]; then
+            echo "::error::Defconfig ${DEFCONFIG} não existe. Disponíveis (star*):"
+            ls arch/arm64/configs/ | grep -i star || true
+            exit 1
+          fi
+          # O SM-G9600 (China/HK, starqltechn) usa MACH_STARQLTE_CHNZC.
+          grep -E "CONFIG_MACH_STARQLTE|CONFIG_SEC_STARQLTE_PROJECT" \
+            "arch/arm64/configs/${DEFCONFIG}" || true
+
+      - name: Instalar dependências
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            git make bc bison flex libssl-dev libelf-dev \
+            python3 zip unzip curl wget ccache cpio \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            binutils-aarch64-linux-gnu
+
+      - name: Baixar ZyC Clang 20
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/clang"
+          RELEASE_JSON="$(curl -fsSL https://api.github.com/repos/ZyCromerZ/Clang/releases)"
+          ZYC_URL="$(printf '%s' "$RELEASE_JSON" | python3 -c '
+          import sys, json
+          for r in json.load(sys.stdin):
+              for a in r.get("assets", []):
+                  if "Clang-20" in a["name"] and a["name"].endswith(".tar.gz"):
+                      print(a["browser_download_url"]); sys.exit()
+          ')"
+          if [ -z "$ZYC_URL" ]; then
+            echo "::warning::ZyC Clang 20 não encontrado; usando clang/lld do apt."
+            sudo apt-get install -y clang lld llvm
+          else
+            echo "Baixando: $ZYC_URL"
+            wget -q "$ZYC_URL" -O /tmp/clang.tar.gz
+            tar -xzf /tmp/clang.tar.gz -C "$HOME/clang" --strip-components=1
+            echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+          fi
+          clang --version || "$HOME/clang/bin/clang" --version
+
+      - name: Integrar ReSukiSU (setup.sh oficial, idempotente)
+        run: |
+          set -euo pipefail
+          if [ -f drivers/kernelsu/Kconfig ]; then
+            echo "drivers/kernelsu já presente na árvore; mantendo a integração existente."
+          else
+            # Método oficial (resukisu.org/guide/build.html): o setup.sh clona
+            # o ReSukiSU, cria o symlink drivers/kernelsu e registra o driver
+            # em drivers/Makefile e drivers/Kconfig. NÃO copiar kernel/* para
+            # drivers/ manualmente (era o erro do workflow antigo).
+            if [ -n "$RESUKISU_REF" ]; then
+              curl -LSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" \
+                | bash -s -- "$RESUKISU_REF"
+            else
+              curl -LSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" \
+                | bash
+            fi
+          fi
+          # Verificações duras: sem isso o CONFIG_KSU nem existe no Kconfig.
+          test -f drivers/kernelsu/Kconfig
+          grep -q "kernelsu" drivers/Makefile
+          grep -q "drivers/kernelsu/Kconfig" drivers/Kconfig
+          echo "ReSukiSU integrado em drivers/kernelsu:"
+          ls drivers/kernelsu | head -20
+
+      - name: Aplicar manual hooks do ReSukiSU (non-GKI 4.9, idempotente)
+        run: |
+          set -euo pipefail
+          # Kernel 4.9 non-GKI: kprobes desta árvore Samsung está desligado
+          # (# CONFIG_KPROBES is not set) e não é confiável; o modo suportado
+          # é CONFIG_KSU_MANUAL_HOOK=y com chamadas ksu_handle_* na fonte.
+          # As âncoras abaixo foram conferidas nesta árvore (4.9.337) e as
+          # assinaturas espelham a integração já existente para este mesmo
+          # kernel. Se uma âncora não casar, o build PARA aqui (fail-loud)
+          # em vez de gerar um kernel sem detecção pelo manager.
+          python3 - <<'PYEOF'
+          import pathlib, sys
+
+          # (arquivo, marcador, âncora exata, texto inserido ANTES da âncora)
+          DECL = [
+            ("fs/exec.c", "ksu_handle_execveat",
+             "int do_execve(struct filename *filename,",
+             "#if defined(CONFIG_KSU)\n"
+             "__attribute__((hot))\n"
+             "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n"
+             "\t\t\t\tvoid *argv, void *envp, int *flags);\n"
+             "#endif\n\n"),
+            ("fs/open.c", "ksu_handle_faccessat",
+             "/*\n * access() needs to use the real uid/gid",
+             "#ifdef CONFIG_KSU\n"
+             "__attribute__((hot))\n"
+             "extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,\n"
+             "\t\t\t\tint *mode, int *flags);\n"
+             "#endif\n\n"),
+            ("fs/stat.c", "ksu_handle_stat",
+             "#if !defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_SYS_NEWFSTATAT)",
+             "#if defined(CONFIG_KSU)\n"
+             "__attribute__((hot))\n"
+             "extern int ksu_handle_stat(int *dfd, const char __user **filename_user,\n"
+             "\t\t\t\tint *flags);\n"
+             "#endif\n\n"),
+            ("fs/read_write.c", "ksu_handle_sys_read",
+             "SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)",
+             "#ifdef CONFIG_KSU\n"
+             "extern bool ksu_vfs_read_hook __read_mostly;\n"
+             "extern __attribute__((cold)) int ksu_handle_sys_read(unsigned int fd,\n"
+             "\t\t\t\tchar __user **buf_ptr, size_t *count_ptr);\n"
+             "#endif\n\n"),
+            ("kernel/reboot.c", "ksu_handle_sys_reboot",
+             "SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,",
+             "#ifdef CONFIG_KSU\n"
+             "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n"
+             "#endif\n\n"),
+            ("drivers/input/input.c", "ksu_handle_input_handle_event",
+             "void input_event(struct input_dev *dev,",
+             "#ifdef CONFIG_KSU\n"
+             "extern bool ksu_input_hook __read_mostly;\n"
+             "extern __attribute__((cold)) int ksu_handle_input_handle_event(\n"
+             "\t\t\tunsigned int *type, unsigned int *code, int *value);\n"
+             "#endif\n\n"),
+          ]
+
+          # (arquivo, âncora exata, substituição) — a âncora é mantida no texto.
+          CALLS = [
+            ("fs/exec.c",
+             "\tstruct user_arg_ptr envp = { .ptr.native = __envp };\n"
+             "\treturn do_execveat_common(AT_FDCWD, filename, argv, envp, 0);",
+             "\tstruct user_arg_ptr envp = { .ptr.native = __envp };\n"
+             "#if defined(CONFIG_KSU)\n"
+             "\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n"
+             "#endif\n"
+             "\treturn do_execveat_common(AT_FDCWD, filename, argv, envp, 0);"),
+            ("fs/open.c",
+             "\tunsigned int lookup_flags = LOOKUP_FOLLOW;\n",
+             "\tunsigned int lookup_flags = LOOKUP_FOLLOW;\n"
+             "#ifdef CONFIG_KSU\n"
+             "\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n"
+             "#endif\n"),
+            ("fs/stat.c",
+             "\tstruct kstat stat;\n\tint error;\n\n"
+             "\terror = vfs_fstatat(dfd, filename, &stat, flag);",
+             "\tstruct kstat stat;\n\tint error;\n\n"
+             "#if defined(CONFIG_KSU)\n"
+             "\tksu_handle_stat(&dfd, &filename, &flag);\n"
+             "#endif\n\n"
+             "\terror = vfs_fstatat(dfd, filename, &stat, flag);"),
+            ("fs/read_write.c",
+             "\tstruct fd f = fdget_pos(fd);\n\tssize_t ret = -EBADF;\n\tloff_t pos;\n",
+             "\tstruct fd f = fdget_pos(fd);\n\tssize_t ret = -EBADF;\n\tloff_t pos;\n\n"
+             "#ifdef CONFIG_KSU\n"
+             "\tif (unlikely(ksu_vfs_read_hook))\n"
+             "\t\tksu_handle_sys_read(fd, &buf, &count);\n"
+             "#endif\n"),
+            ("kernel/reboot.c",
+             "\tchar buffer[256];\n\tint ret = 0;\n",
+             "\tchar buffer[256];\n\tint ret = 0;\n\n"
+             "#ifdef CONFIG_KSU\n"
+             "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n"
+             "#endif\n"),
+            ("drivers/input/input.c",
+             "\tunsigned long flags;\n\tint idx;\n",
+             "\tunsigned long flags;\n\tint idx;\n\n"
+             "#ifdef CONFIG_KSU\n"
+             "\tif (unlikely(ksu_input_hook))\n"
+             "\t\tksu_handle_input_handle_event(&type, &code, &value);\n"
+             "#endif\n"),
+          ]
+
+          def patch(path, fn):
+              p = pathlib.Path(path)
+              text = p.read_text()
+              new = fn(text, path)
+              if new != text:
+                  p.write_text(new)
+                  print(f"patched: {path}")
+
+          for path, marker, anchor, insert in DECL:
+              def fn(text, path=path, marker=marker, anchor=anchor, insert=insert):
+                  if marker in text:
+                      print(f"ok (já presente): {path} {marker}")
+                      return text
+                  if anchor not in text:
+                      sys.exit(f"ERRO: âncora não encontrada em {path}: {anchor[:60]!r}")
+                  return text.replace(anchor, insert + anchor, 1)
+              patch(path, fn)
+
+          for path, anchor, replacement in CALLS:
+              marker = replacement.split("ksu_handle_")[1].split("(")[0]
+              def fn(text, path=path, anchor=anchor, replacement=replacement, marker=marker):
+                  if f"ksu_handle_{marker}(" in text and text.count(f"ksu_handle_{marker}(") >= 2:
+                      print(f"ok (já presente): {path} ksu_handle_{marker}")
+                      return text
+                  if anchor not in text:
+                      sys.exit(f"ERRO: âncora de chamada não encontrada em {path}")
+                  return text.replace(anchor, replacement, 1)
+              patch(path, fn)
+
+          # compat_do_execve (apps 32-bit): segunda chamada do execve.
+          p = pathlib.Path("fs/exec.c")
+          text = p.read_text()
+          if text.count("ksu_handle_execveat((int *)AT_FDCWD") < 2:
+              anchor = ("\tstruct user_arg_ptr envp = {\n"
+                        "\t\t.is_compat = true,\n"
+                        "\t\t.ptr.compat = __envp,\n"
+                        "\t};\n"
+                        "\treturn do_execveat_common(AT_FDCWD, filename, argv, envp, 0);")
+              if anchor not in text:
+                  sys.exit("ERRO: âncora compat_do_execve não encontrada em fs/exec.c")
+              text = text.replace(anchor, anchor.replace(
+                  "\treturn do_execveat_common",
+                  "#if defined(CONFIG_KSU)\n"
+                  "\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n"
+                  "#endif\n"
+                  "\treturn do_execveat_common"), 1)
+              p.write_text(text)
+              print("patched: fs/exec.c (compat_do_execve)")
+          print("Manual hooks OK.")
+          PYEOF
+          grep -rn "ksu_handle_" fs/exec.c fs/open.c fs/stat.c fs/read_write.c \
+            kernel/reboot.c drivers/input/input.c | grep -v "^Binary"
+
+      - name: Configurar kernel (KSU + zRAM + LOCALVERSION)
+        run: |
+          set -euo pipefail
+          CLANG_BIN=""
+          [ -f "$HOME/clang/bin/clang" ] && CLANG_BIN="$HOME/clang/bin/"
+          echo "CLANG_BIN=${CLANG_BIN}" >> "$GITHUB_ENV"
+
+          BUILD_FLAGS=(
+            ARCH=arm64
+            CC="${CLANG_BIN}clang"
+            CLANG_TRIPLE="aarch64-linux-gnu-"
+            CROSS_COMPILE="aarch64-linux-gnu-"
+            CROSS_COMPILE_ARM32="arm-linux-gnueabi-"
+            LD="${CLANG_BIN}ld.lld"
+            AR="${CLANG_BIN}llvm-ar"
+            NM="${CLANG_BIN}llvm-nm"
+            OBJCOPY="${CLANG_BIN}llvm-objcopy"
+            OBJDUMP="${CLANG_BIN}llvm-objdump"
+            STRIP="${CLANG_BIN}llvm-strip"
+          )
+          printf '%s\n' "${BUILD_FLAGS[@]}" > /tmp/build_flags.txt
+
+          make O="$OUT_DIR" "${BUILD_FLAGS[@]}" "$DEFCONFIG"
+
+          CFG="scripts/config --file $OUT_DIR/.config"
+          # ReSukiSU: built-in + manual hooks. SUSFS fica DESLIGADO: o projeto
+          # não suporta SUSFS em non-GKI sem backport manual dos patches
+          # kernel-side; ligar CONFIG_KSU_SUSFS sem fs/susfs.c quebra o build.
+          $CFG --enable KSU
+          $CFG --enable KSU_MANUAL_HOOK
+          $CFG --disable KSU_SUSFS
+          $CFG --disable KSU_DISABLE_MANAGER
+          # zRAM/RAM: já vêm ligados neste defconfig (ZRAM/ZSMALLOC/SWAP,
+          # algoritmo padrão "lz4kd" da Samsung); reforçar de forma explícita
+          # e verificável, sem inventar símbolo que não existe na árvore.
+          for c in SWAP ZRAM ZSMALLOC FRONTSWAP ZPOOL \
+                   CRYPTO_LZ4 CRYPTO_LZO CRYPTO_ZSTD \
+                   LZ4_COMPRESS LZ4_DECOMPRESS ZSTD_COMPRESS ZSTD_DECOMPRESS \
+                   OVERLAY_FS KALLSYMS KALLSYMS_ALL CPU_FREQ CPU_FREQ_GOV_SCHEDUTIL; do
+            $CFG --enable "$c"
+          done
+          if grep -rq "config ZRAM_DEFAULT_COMP_ALGORITHM" drivers/block/zram/Kconfig; then
+            $CFG --set-str ZRAM_DEFAULT_COMP_ALGORITHM "lz4kd"
+          fi
+          # Nome do kernel: uname -r vira 4.9.337-<Nome>
+          SAFE_NAME="$(printf '%s' "$KERNEL_NAME" | tr -cd 'A-Za-z0-9._-')"
+          $CFG --set-str LOCALVERSION "-${SAFE_NAME}"
+          $CFG --disable LOCALVERSION_AUTO
+
+          make O="$OUT_DIR" "${BUILD_FLAGS[@]}" olddefconfig
+
+          echo "== Configs efetivas =="
+          grep -E "^CONFIG_(KSU|KSU_MANUAL_HOOK|ZRAM|ZSMALLOC|SWAP|LOCALVERSION)=" \
+            "$OUT_DIR/.config" || true
+          # Falha cedo se o KSU não entrou (ex.: Kconfig não registrado).
+          grep -qx "CONFIG_KSU=y" "$OUT_DIR/.config"
+          grep -qx "CONFIG_KSU_MANUAL_HOOK=y" "$OUT_DIR/.config"
+          grep -qx "CONFIG_ZRAM=y" "$OUT_DIR/.config"
+          grep -qx "CONFIG_ZSMALLOC=y" "$OUT_DIR/.config"
+
+      - name: Compilar kernel
+        run: |
+          set -euo pipefail
+          mapfile -t BUILD_FLAGS < /tmp/build_flags.txt
+          make O="$OUT_DIR" "${BUILD_FLAGS[@]}" -j"$(nproc)" 2>&1 | tee build.log
+
+          for img in Image.gz-dtb Image.gz Image; do
+            if [ -f "$OUT_DIR/arch/arm64/boot/$img" ]; then
+              echo "KERNEL_IMAGE=$OUT_DIR/arch/arm64/boot/$img" >> "$GITHUB_ENV"
+              echo "Kernel compilado: $img ($(du -h "$OUT_DIR/arch/arm64/boot/$img" | cut -f1))"
+              exit 0
+            fi
+          done
+          echo "::error::Nenhuma imagem de kernel gerada."
+          tail -80 build.log
+          exit 1
+
+      - name: Verificar KSU e zRAM no kernel final
+        run: |
+          set -euo pipefail
+          echo "== .config final =="
+          for c in CONFIG_KSU=y CONFIG_KSU_MANUAL_HOOK=y CONFIG_ZRAM=y \
+                   CONFIG_ZSMALLOC=y CONFIG_SWAP=y; do
+            grep -qx "$c" "$OUT_DIR/.config" || {
+              echo "::error::$c ausente no .config final"; exit 1; }
+            echo "OK $c"
+          done
+          if grep -qx "CONFIG_KSU_SUSFS=y" "$OUT_DIR/.config"; then
+            echo "::error::CONFIG_KSU_SUSFS=y sem patches SUSFS kernel-side"
+            exit 1
+          fi
+          echo "== Símbolos KSU no System.map =="
+          # Se o manager não detectar, quase sempre é porque estes símbolos
+          # não entraram no vmlinux (hook/integração faltando).
+          for s in ksu_handle_execveat ksu_handle_faccessat ksu_handle_stat \
+                   ksu_handle_sys_reboot ksu_handle_input_handle_event; do
+            grep -qw "$s" "$OUT_DIR/System.map" || {
+              echo "::error::Símbolo $s ausente no System.map"; exit 1; }
+            echo "OK $s"
+          done
+          grep -c " ksu_" "$OUT_DIR/System.map" || true
+          grep "Linux version" "$OUT_DIR/System.map" >/dev/null 2>&1 || true
+          strings "$OUT_DIR/vmlinux" 2>/dev/null | grep -m1 "Linux version 4.9" || true
+
+      - name: Empacotar AnyKernel3 (detecção de modelo)
+        run: |
+          set -euo pipefail
+          rm -rf AnyKernel3
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 AnyKernel3
+          cp "$KERNEL_IMAGE" "AnyKernel3/$(basename "$KERNEL_IMAGE")"
+
+          SAFE_NAME="$(printf '%s' "$KERNEL_NAME" | tr -cd 'A-Za-z0-9._-')"
+          cat > AnyKernel3/anykernel.sh <<EOF
+          # AnyKernel3 - ${KERNEL_NAME} para Galaxy S9 ${MODEL} (${DEVICE})
+          properties() { '
+          kernel.string=${KERNEL_NAME} Kernel for Galaxy S9 ${MODEL} by AxisWorker
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=${DEVICE}
+          device.name2=${MODEL}
+          supported.versions=
+          supported.patchlevels=
+          '; }
+          block=/dev/block/platform/soc/1d84000.ufshc/by-name/boot;
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          . tools/ak3-core.sh;
+          dump_boot;
+          write_boot;
+          EOF
+          cat AnyKernel3/anykernel.sh
+
+          ZIP_NAME="${SAFE_NAME}-${MODEL}-${DEVICE}-$(date +%Y%m%d-%H%M)-${GITHUB_SHA::7}.zip"
+          (cd AnyKernel3 && zip -r9 "../$ZIP_NAME" . -x '*.git*' README.md '*placeholder*')
+          sha256sum "$ZIP_NAME" | tee "$ZIP_NAME.sha256"
+          echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
+          ls -lh "$ZIP_NAME"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.kernel_name }}-SM-G9600-${{ github.run_number }}
+          path: |
+            ${{ env.ZIP_NAME }}
+            ${{ env.ZIP_NAME }}.sha256
+            build.log
+            out/.config
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Criar release (opcional)
+        if: ${{ inputs.create_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.kernel_name }}-g9600-${{ github.run_number }}
+          name: "${{ inputs.kernel_name }} Kernel - SM-G9600 (Build #${{ github.run_number }})"
+          body: |
+            ## ${{ inputs.kernel_name }} Kernel para Galaxy S9 SM-G9600 (starqltechn)
+            - Base: 4.9.337, defconfig `${{ inputs.defconfig }}`
+            - ReSukiSU built-in (manual hooks) — instale o manager do ReSukiSU
+            - zRAM habilitado (algoritmo padrão lz4kd)
+
+            ### Instalação (TWRP)
+            1. Faça backup da partição **boot** no TWRP antes de tudo
+            2. Flash do ZIP (o instalador confere o modelo: starqltechn/SM-G9600)
+            3. Reboot to System e abra o manager do ReSukiSU
+            4. Se der bootloop, restaure o backup do boot pelo TWRP
+          files: |
+            ${{ env.ZIP_NAME }}
+            ${{ env.ZIP_NAME }}.sha256
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
