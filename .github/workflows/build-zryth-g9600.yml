@@ -397,13 +397,26 @@ jobs:
       - name: Configure kernel (KSU, zRAM, LOCALVERSION)
         run: |
           set -euo pipefail
-          # ologk.h: PR #1 copies it into include/linux/ for the Skater
-          # source. This tree already ships include/linux/ologk.h, so
-          # only copy when it is missing instead of overwriting it.
-          if [ ! -f include/linux/ologk.h ] && [ -f drivers/kperfmon/ologk.h ]; then
-            cp drivers/kperfmon/ologk.h include/linux/ologk.h
-            echo "Copied drivers/kperfmon/ologk.h to include/linux/ologk.h"
-          fi
+          # perflog/ologk compatibility header (run #3 link fix):
+          # include/linux/ologk.h in this tree is the "real" header:
+          # ologk(...) expands to perflog(...) and perflog() is only
+          # defined by drivers/kperfmon/kperfmon.c, which is built
+          # only inside a full Android tree (its Makefile requires
+          # ../../system/core/liblog/include/log/perflog.h). In a
+          # standalone build the kperfmon Makefile instead builds the
+          # empty ologk.o stub and copies the dummy header
+          # drivers/kperfmon/ologk.h (perflog/ologk as no-op macros)
+          # over include/linux/ologk.h as a Makefile-parse side
+          # effect. That copy races the parallel build: block/genhd.c
+          # and drivers/cpufreq/cpufreq.c can compile against the real
+          # header first, leaving an undefined perflog symbol at the
+          # final vmlinux link (run #3). Preinstall the dummy header
+          # before any make invocation, exactly like PR #1's REL11
+          # and Skater builds do, and verify it took effect.
+          cp drivers/kperfmon/ologk.h include/linux/ologk.h
+          grep -qx '#define perflog(...)' include/linux/ologk.h
+          grep -qx '#define ologk(...)' include/linux/ologk.h
+          echo "Installed dummy perflog/ologk header for standalone build"
 
           make ARCH=arm64 CC=clang LLVM=1 O="$OUT_DIR" "$DEFCONFIG"
 
@@ -456,13 +469,34 @@ jobs:
 
       - name: Build kernel
         run: |
-          set -euo pipefail
+          set -uo pipefail
           # Same build line as the compiling PR #1 recipe, including
           # headers_install before the image build.
+          #
+          # Log handling (runs #2/#3): do NOT pipe make through tee.
+          # This 4.9 tree emits a large volume of clang warnings; in
+          # runs #2/#3 the step log filled with "LLVM ERROR: Broken
+          # pipe" and ended mid-compilation in the web view, hiding
+          # the real final error. Redirect to build.log instead (the
+          # full log is uploaded as an artifact either way), then
+          # print only the tail so the terminating error is visible
+          # in the step log. Exit status is make's own, explicitly.
           make ARCH=arm64 CC=clang LLVM=1 O="$OUT_DIR" headers_install \
-            2>&1 | tee build.log
+            > build.log 2>&1
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::headers_install failed with exit code $rc; last 200 log lines:"
+            tail -n 200 build.log
+            exit "$rc"
+          fi
           make ARCH=arm64 CC=clang LLVM=1 O="$OUT_DIR" \
-            -j"$(nproc)" Image.gz-dtb 2>&1 | tee -a build.log
+            -j"$(nproc)" Image.gz-dtb >> build.log 2>&1
+          rc=$?
+          echo "Build finished with exit code $rc; last 200 log lines:"
+          tail -n 200 build.log
+          if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
           test -s "$OUT_DIR/arch/arm64/boot/Image.gz-dtb"
           echo "Kernel image: $(du -h "$OUT_DIR/arch/arm64/boot/Image.gz-dtb" | cut -f1)"
 
