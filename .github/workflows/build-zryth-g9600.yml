@@ -474,7 +474,7 @@ jobs:
           for c in TIMA TIMA_LOG TIMA_UEVENT KNOX_KAP KNOX_NCM \
                    TZIC TZIC_USE_QSEECOM SECURITY_DSMS \
                    GAF GAF_V6 ICD ICD_USE_QSEECOM \
-                   SEC_LOG_LAST_KMSG SAMSUNG_FREECESS \
+                   SEC_LOG_LAST_KMSG \
                    USB_ANDROID_SAMSUNG_COMPOSITE; do
             $CFG --enable "$c"
           done
@@ -491,10 +491,16 @@ jobs:
           # be neutralized in source. Enabling them here would most
           # likely break BakaSU or boot, so they stay off and are
           # explicitly verified off below.
+          # SAMSUNG_FREECESS also stays OFF (run #6): enabling it
+          # compiled freecess_pkg.c, which references the binder
+          # symbol binders_in_transcation that this tree's binder
+          # does not define, failing the final vmlinux link. It is
+          # a freezer heuristic, not a boot requirement, so it is
+          # dropped instead of patching binder/freecess source.
           for c in UH_RKP RKP_KDP RKP_NS_PROT RKP_DMAP_PROT \
                    RKP_CFP RKP_CFP_JOPP RKP_CFP_ROPP \
                    TIMA_LKMAUTH TIMA_LKM_BLOCK \
-                   SECURITY_DEFEX FIVE PROCA; do
+                   SECURITY_DEFEX FIVE PROCA SAMSUNG_FREECESS; do
             $CFG --disable "$c"
           done
           # dm-verity forward error correction, as in AospKSU: if the
@@ -584,7 +590,6 @@ jobs:
                    CONFIG_TZIC_USE_QSEECOM CONFIG_SECURITY_DSMS \
                    CONFIG_GAF CONFIG_GAF_V6 CONFIG_ICD \
                    CONFIG_ICD_USE_QSEECOM CONFIG_SEC_LOG_LAST_KMSG \
-                   CONFIG_SAMSUNG_FREECESS \
                    CONFIG_USB_ANDROID_SAMSUNG_COMPOSITE \
                    CONFIG_DM_ANDROID_VERITY_AT_MOST_ONCE_DEFAULT_ENABLED \
                    CONFIG_CC_STACKPROTECTOR_STRONG; do
