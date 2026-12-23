@@ -11,6 +11,17 @@
 # ksu_handle_newfstat_ret / ksu_handle_fstat64_ret stat hooks and the
 # ksu_handle_post_execveat post-exec hook. BakaSU and the toolchain are
 # now pinned, following the recipe that already compiles in PR #1.
+#
+# v4 is a ROM-compatibility variant. The maintainer's current ROM only
+# boots its bundled AospKSU 4.9.337 kernel (KernelSU + Droidspaces).
+# Comparing the embedded configs of that kernel and the v3 Zryth build
+# shows 218 differing symbols, but namespaces, binder, SELinux and
+# cgroups are identical, so Droidspaces support is not the gap. The
+# configure step below matches the plausibly boot-relevant subset of
+# the AospKSU configuration (Samsung service-facing security stack,
+# dm-verity FEC, WLAN region, stack protector) while deliberately
+# keeping the root-blocking enforcers off (see the fragment comments).
+# BakaSU pin, toolchain, defconfig and zRAM are unchanged from v3.
 name: Build Zryth Kernel - G9600 (starqltechn)
 
 "on":
@@ -394,7 +405,7 @@ jobs:
             kernel/reboot.c kernel/sys.c drivers/input/input.c \
             | tee hook-check.txt
 
-      - name: Configure kernel (KSU, zRAM, LOCALVERSION)
+      - name: Configure kernel (KSU, zRAM, ROM compatibility, LOCALVERSION)
         run: |
           set -euo pipefail
           # perflog/ologk compatibility header (run #3 link fix):
@@ -444,6 +455,83 @@ jobs:
           if grep -rq "config ZRAM_DEFAULT_COMP_ALGORITHM" drivers/block/zram/Kconfig; then
             $CFG --set-str ZRAM_DEFAULT_COMP_ALGORITHM "lz4kd"
           fi
+          # ---- v4 ROM-compatibility fragment (AospKSU-matched) ----
+          # Evidence: IKCONFIG diff between the ROM's required
+          # AospKSU kernel and the v3 Zryth build (218 symbols).
+          # Namespaces/binder/SELinux/cgroups already match, so only
+          # the subset below is changed. Everything else that differs
+          # (zRAM, F2FS, EROFS, overlayfs, BBR, BFQ, BORE, WireGuard)
+          # stays as Zryth has it: those are features the AospKSU
+          # lacks, not requirements it imposes.
+          #
+          # Samsung service-facing stack, matched to AospKSU: TIMA
+          # measurement/logging/uevent, Knox KAP/NCM, TZIC and DSMS
+          # are the interfaces Samsung/One UI services probe at boot.
+          # TIMA_LKMAUTH/TIMA_LKM_BLOCK stay OFF even though AospKSU
+          # has them on: they authenticate/block loadable modules,
+          # which is not a boot requirement and only adds a failure
+          # mode for vendor modules.
+          for c in TIMA TIMA_LOG TIMA_UEVENT KNOX_KAP KNOX_NCM \
+                   TZIC TZIC_USE_QSEECOM SECURITY_DSMS \
+                   GAF GAF_V6 ICD ICD_USE_QSEECOM \
+                   SEC_LOG_LAST_KMSG SAMSUNG_FREECESS \
+                   USB_ANDROID_SAMSUNG_COMPOSITE; do
+            $CFG --enable "$c"
+          done
+          # Deliberately NOT matched: UH_RKP/RKP_KDP/RKP_NS_PROT/
+          # RKP_DMAP_PROT/RKP_CFP (JOPP/ROPP), SECURITY_DEFEX, FIVE
+          # and PROCA. These are the enforcers that protect cred and
+          # namespace structures and kill privilege escalation;
+          # every Samsung KernelSU build disables them because they
+          # physically block root (KDP makes cred read-only, DEFEX
+          # kills processes that gain root). AospKSU shipping them
+          # as =y does not prove enforcement is active there: its
+          # KernelSU is embedded in a way that leaves no CONFIG_KSU
+          # in the embedded config, so its enforcement may already
+          # be neutralized in source. Enabling them here would most
+          # likely break BakaSU or boot, so they stay off and are
+          # explicitly verified off below.
+          for c in UH_RKP RKP_KDP RKP_NS_PROT RKP_DMAP_PROT \
+                   RKP_CFP RKP_CFP_JOPP RKP_CFP_ROPP \
+                   TIMA_LKMAUTH TIMA_LKM_BLOCK \
+                   SECURITY_DEFEX FIVE PROCA; do
+            $CFG --disable "$c"
+          done
+          # dm-verity forward error correction, as in AospKSU: if the
+          # ROM's vendor/system partitions carry FEC data, the
+          # kernel must understand it to mount them verified.
+          $CFG --enable DM_VERITY_FEC
+          $CFG --enable DM_ANDROID_VERITY_AT_MOST_ONCE_DEFAULT_ENABLED
+          # WLAN regulatory region matched to AospKSU (100, not the
+          # defconfig's 300): region mismatches surface as Wi-Fi
+          # refusing channels or failing to start on some ROMs.
+          $CFG --set-val WLAN_REGION_CODE 100
+          # Stack protector strong, as in AospKSU (Zryth had none).
+          # Low risk, and some Samsung services check hardening
+          # flags; verified as a warning below because olddefconfig
+          # may drop it if the compiler probe fails.
+          $CFG --enable CC_STACKPROTECTOR
+          $CFG --enable CC_STACKPROTECTOR_STRONG
+          $CFG --disable CC_STACKPROTECTOR_NONE
+          # NOT matched, on purpose:
+          # - MACH_STARQLTE_CAN_SINGLE: AospKSU sets it, but it also
+          #   ships only CHN Rev14 DTBs, which this tree's DTS
+          #   Makefile would not produce under CAN_SINGLE (it would
+          #   fall back to the generic starqlte DTB set and lose the
+          #   CHN board files). The device is a CHN SM-G9600, so
+          #   CHNZC plus the full CHN Rev02-Rev14 DTB set stays; the
+          #   bootloader picks the matching board revision and extra
+          #   DTBs are inert. Trimming to Rev14-only would only save
+          #   size and risks a wrong-revision board not booting.
+          # - NFC_PN547/NFC_PN547_ESE_SUPPORT with SEC_NFC off:
+          #   AospKSU is a multi-device kernel (S9/S9+/Note9) and
+          #   carries the NXP driver for other variants; this
+          #   device's DTB describes sec-nfc hardware, so SEC_NFC
+          #   stays on and PN547 stays off.
+          # - CORESIGHT, CRYPTO_FIPS, watchdog: debug/crypto-mode
+          #   differences with no plausible boot requirement; left
+          #   alone to keep this change attributable.
+
           SAFE_NAME="$(printf '%s' "$KERNEL_NAME" | tr -cd 'A-Za-z0-9._-')"
           $CFG --set-str LOCALVERSION "-${SAFE_NAME}"
           $CFG --disable LOCALVERSION_AUTO
@@ -464,6 +552,46 @@ jobs:
             if grep -qx "${c}=y" "$OUT_DIR/.config"; then
               echo "::error::${c}=y must stay off for the manual-hook build"
               exit 1
+            fi
+          done
+          echo "== v4 ROM-compatibility fragment =="
+          # Hard requirements: these must survive olddefconfig, or the
+          # variant is not what it claims to be.
+          for c in CONFIG_TIMA=y CONFIG_KNOX_KAP=y CONFIG_KNOX_NCM=y \
+                   CONFIG_TZIC=y CONFIG_DM_VERITY_FEC=y \
+                   CONFIG_WLAN_REGION_CODE=100 \
+                   CONFIG_MACH_STARQLTE_CHNZC=y CONFIG_SEC_NFC=y; do
+            grep -qx "$c" "$OUT_DIR/.config" || {
+              echo "::error::$c missing from .config after olddefconfig"
+              exit 1; }
+            echo "OK $c"
+          done
+          # Root-blocking enforcers must stay off (see fragment notes).
+          for c in CONFIG_UH_RKP CONFIG_RKP_KDP CONFIG_RKP_NS_PROT \
+                   CONFIG_RKP_DMAP_PROT CONFIG_RKP_CFP \
+                   CONFIG_TIMA_LKMAUTH CONFIG_TIMA_LKM_BLOCK \
+                   CONFIG_SECURITY_DEFEX CONFIG_FIVE CONFIG_PROCA; do
+            if grep -qx "${c}=y" "$OUT_DIR/.config"; then
+              echo "::error::${c}=y would block BakaSU root; must stay off"
+              exit 1
+            fi
+            echo "OK ${c} off"
+          done
+          # Best-effort matches: report, do not fail, if Kconfig
+          # dependencies drop them. The uploaded .config is the
+          # evidence either way.
+          for c in CONFIG_TIMA_LOG CONFIG_TIMA_UEVENT \
+                   CONFIG_TZIC_USE_QSEECOM CONFIG_SECURITY_DSMS \
+                   CONFIG_GAF CONFIG_GAF_V6 CONFIG_ICD \
+                   CONFIG_ICD_USE_QSEECOM CONFIG_SEC_LOG_LAST_KMSG \
+                   CONFIG_SAMSUNG_FREECESS \
+                   CONFIG_USB_ANDROID_SAMSUNG_COMPOSITE \
+                   CONFIG_DM_ANDROID_VERITY_AT_MOST_ONCE_DEFAULT_ENABLED \
+                   CONFIG_CC_STACKPROTECTOR_STRONG; do
+            if grep -qx "${c}=y" "$OUT_DIR/.config"; then
+              echo "OK ${c}=y"
+            else
+              echo "::warning::${c} did not survive olddefconfig"
             fi
           done
 
@@ -593,6 +721,7 @@ jobs:
             - Base: 4.9.337, defconfig `${{ env.DEFCONFIG }}`
             - BakaSU (formerly ReSukiSU) built-in, manual hooks, pinned at `${{ env.RESUKISU_REF }}`
             - zRAM enabled (default algorithm lz4kd)
+            - ROM-compatibility variant: Samsung service-facing stack and dm-verity FEC matched to the AospKSU kernel the current ROM requires; root-blocking enforcers (RKP/KDP, DEFEX, FIVE, PROCA) stay off
 
             ### Install (TWRP)
             1. Back up the **boot** partition in TWRP first
