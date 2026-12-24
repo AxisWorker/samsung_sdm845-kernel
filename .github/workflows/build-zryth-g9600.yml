@@ -493,6 +493,71 @@ jobs:
           grep -q "zryth_hidden_flags" fs/proc/cmdline.c
           echo "v6 anchors verified"
 
+      - name: Apply v8 GPU clock step (710 to 845 MHz top level)
+        run: |
+          set -euo pipefail
+          # v8: single GPU overclock step, everything else identical to v7.
+          # Stock sdm845 v2 GPU table tops at 710 MHz on the HIGH_L1
+          # (TURBO_L1) voltage corner. 845 MHz on the same corner is the
+          # documented Anarchy/Andrey step for this device family; no new
+          # voltage is invented. Thermal throttling stays fully active.
+          # Also fix the v2 rate_max corner map: it wrote VDD_GX_MIN twice
+          # and never set NOMINAL_L1, shifting every corner cap.
+          python3 - <<'PYEOF'
+          import pathlib, re, sys
+          p = pathlib.Path("drivers/clk/qcom/gpucc-sdm845.c")
+          s = p.read_text()
+          old_tbl = "\tF(710000000, P_CRC_DIV,  1, 0, 0),\n\t{ }\n};\n\nstatic const struct freq_tbl ftbl_gpu_cc_gx_gfx3d_clk_src_sdm670[]"
+          new_tbl = "\tF(845000000, P_CRC_DIV,  1, 0, 0),\n\t{ }\n};\n\nstatic const struct freq_tbl ftbl_gpu_cc_gx_gfx3d_clk_src_sdm670[]"
+          if old_tbl in s:
+              s = s.replace(old_tbl, new_tbl, 1)
+          elif new_tbl not in s:
+              sys.exit("ERROR: v2 GPU freq table anchor not found")
+          old_map = """\tgpu_cc_gx_gfx3d_clk_src.clkr.hw.init->rate_max[VDD_GX_MIN] = 180000000;
+          \tgpu_cc_gx_gfx3d_clk_src.clkr.hw.init->rate_max[VDD_GX_MIN] = 257000000;
+          \tgpu_cc_gx_gfx3d_clk_src.clkr.hw.init->rate_max[VDD_GX_LOWER] = 342000000;
+          \tgpu_cc_gx_gfx3d_clk_src.clkr.hw.init->rate_max[VDD_GX_LOW] = 414000000;
+          \tgpu_cc_gx_gfx3d_clk_src.clkr.hw.init->rate_max[VDD_GX_LOW_L1] = 520000000;
+          \tgpu_cc_gx_gfx3d_clk_src.clkr.hw.init->rate_max[VDD_GX_NOMINAL] = 596000000;
+          \tgpu_cc_gx_gfx3d_clk_src.clkr.hw.init->rate_max[VDD_GX_HIGH] = 675000000;
+          \tgpu_cc_gx_gfx3d_clk_src.clkr.hw.init->rate_max[VDD_GX_HIGH_L1] = 710000000;"""
+          new_map = """\tgpu_cc_gx_gfx3d_clk_src.clkr.hw.init->rate_max[VDD_GX_MIN] = 180000000;
+          \tgpu_cc_gx_gfx3d_clk_src.clkr.hw.init->rate_max[VDD_GX_LOWER] = 257000000;
+          \tgpu_cc_gx_gfx3d_clk_src.clkr.hw.init->rate_max[VDD_GX_LOW] = 342000000;
+          \tgpu_cc_gx_gfx3d_clk_src.clkr.hw.init->rate_max[VDD_GX_LOW_L1] = 414000000;
+          \tgpu_cc_gx_gfx3d_clk_src.clkr.hw.init->rate_max[VDD_GX_NOMINAL] = 520000000;
+          \tgpu_cc_gx_gfx3d_clk_src.clkr.hw.init->rate_max[VDD_GX_NOMINAL_L1] = 596000000;
+          \tgpu_cc_gx_gfx3d_clk_src.clkr.hw.init->rate_max[VDD_GX_HIGH] = 675000000;
+          \tgpu_cc_gx_gfx3d_clk_src.clkr.hw.init->rate_max[VDD_GX_HIGH_L1] = 845000000;"""
+          if old_map in s:
+              s = s.replace(old_map, new_map, 1)
+          elif new_map not in s:
+              sys.exit("ERROR: v2 GPU rate_max map anchor not found")
+          p.write_text(s)
+          # Samsung flattened DTS: raise only the top GPU power level in
+          # the starqlte-chn (SM-G9600) device trees shipped in the ZIP.
+          dts = sorted(pathlib.Path("arch/arm64/boot/dts/samsung").glob(
+              "sdm845-sec-starqlte-chn-*.dts"))
+          if not dts:
+              sys.exit("ERROR: no starqlte-chn DTS files found")
+          pat = re.compile(r"(qcom,gpu-freq\s*=\s*<)710000000(>)")
+          done = re.compile(r"(qcom,gpu-freq\s*=\s*<)845000000(>)")
+          for f in dts:
+              t = f.read_text()
+              n = len(pat.findall(t))
+              if n == 1:
+                  f.write_text(pat.sub(r"\g<1>845000000\g<2>", t, count=1))
+              elif n == 0 and len(done.findall(t)) == 1:
+                  pass
+              else:
+                  sys.exit(f"ERROR: {f.name}: expected exactly one 710MHz "
+                           f"gpu-freq, found {n}")
+          print(f"v8 GPU step OK ({len(dts)} DTS files).")
+          PYEOF
+          grep -q "F(845000000" drivers/clk/qcom/gpucc-sdm845.c
+          grep -q "VDD_GX_HIGH_L1\] = 845000000" drivers/clk/qcom/gpucc-sdm845.c
+          echo "v8 anchors verified"
+
       - name: Configure kernel (KSU, zRAM, ROM compatibility, LOCALVERSION)
         run: |
           set -euo pipefail
