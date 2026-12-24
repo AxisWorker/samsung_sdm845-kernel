@@ -534,25 +534,53 @@ jobs:
           elif new_map not in s:
               sys.exit("ERROR: v2 GPU rate_max map anchor not found")
           p.write_text(s)
-          # Samsung flattened DTS: raise only the top GPU power level in
-          # the starqlte-chn (SM-G9600) device trees shipped in the ZIP.
+          # Samsung flattened DTS (run #12 fix): these are decompiled
+          # DTBs, so qcom,gpu-freq values are HEX cells, not decimal,
+          # and the top level differs by board revision: r02 tops at
+          # 600 MHz (0x23c34600, sdm845 v1 silicon) while r14 tops at
+          # 710 MHz (0x2a51bd80, v2). The kgsl power levels come from
+          # these DTS entries, so the 710 -> 845 raise must land here
+          # too or kgsl never requests the new gpucc top step; but
+          # older revisions with a lower top are left untouched and
+          # only reported. Diagnostic-first: print every level found.
           dts = sorted(pathlib.Path("arch/arm64/boot/dts/samsung").glob(
               "sdm845-sec-starqlte-chn-*.dts"))
           if not dts:
               sys.exit("ERROR: no starqlte-chn DTS files found")
-          pat = re.compile(r"(qcom,gpu-freq\s*=\s*<)710000000(>)")
-          done = re.compile(r"(qcom,gpu-freq\s*=\s*<)845000000(>)")
+          cell = re.compile(r"(qcom,gpu-freq\s*=\s*<)(0x[0-9a-fA-F]+|\d+)(>)")
+          patched = skipped = 0
           for f in dts:
               t = f.read_text()
-              n = len(pat.findall(t))
-              if n == 1:
-                  f.write_text(pat.sub(r"\g<1>845000000\g<2>", t, count=1))
-              elif n == 0 and len(done.findall(t)) == 1:
-                  pass
+              vals = [int(v, 0) for _, v, _ in cell.findall(t)]
+              print(f"{f.name}: gpu-freq levels "
+                    f"{[v // 1000000 for v in vals]} MHz")
+              if not vals:
+                  sys.exit(f"ERROR: {f.name}: no qcom,gpu-freq entries")
+              top = max(vals)
+              if top == 845000000:
+                  print(f"  already 845 MHz top, ok")
+                  patched += 1
+              elif top == 710000000:
+                  if vals.count(710000000) != 1:
+                      sys.exit(f"ERROR: {f.name}: 710MHz top not unique")
+                  t2 = cell.sub(
+                      lambda m: m.group(1) + "0x325dad40" + m.group(3)
+                      if int(m.group(2), 0) == 710000000 else m.group(0),
+                      t, count=0)
+                  if "0x325dad40" not in t2 or "0x2a51bd80" in t2:
+                      sys.exit(f"ERROR: {f.name}: 710->845 rewrite failed")
+                  f.write_text(t2)
+                  print(f"  top level 710 -> 845 MHz (0x325dad40)")
+                  patched += 1
               else:
-                  sys.exit(f"ERROR: {f.name}: expected exactly one 710MHz "
-                           f"gpu-freq, found {n}")
-          print(f"v8 GPU step OK ({len(dts)} DTS files).")
+                  print(f"  top is {top // 1000000} MHz, not 710: "
+                        f"older revision, left untouched")
+                  skipped += 1
+          if patched == 0:
+              sys.exit("ERROR: no DTS had a 710/845 MHz top level; "
+                       "the GPU step would not reach kgsl")
+          print(f"v8 GPU step OK ({patched} DTS at 845 MHz top, "
+                f"{skipped} older revisions skipped).")
           PYEOF
           grep -q "F(845000000" drivers/clk/qcom/gpucc-sdm845.c
           grep -q "VDD_GX_HIGH_L1\] = 845000000" drivers/clk/qcom/gpucc-sdm845.c
