@@ -25,10 +25,15 @@
 #
 # v4.1 booted on stock Android 10 with BakaSU detected built-in.
 # v5 adds only the low-risk, config-only subset of the performance
-# tweaks from the XDA reference kernels (Andrey REL11 and Anarchy):
-# most of that list is already in this tree (see the v5 fragment
-# comments), and the rest needs source patches, so it is deferred
-# to later, separate steps instead of being smuggled in here.
+# tweaks from the XDA reference kernels (Andrey REL11 and Anarchy).
+# v6 (maintainer asked to proceed before testing v5, so the v6 test
+# covers both) adds the clean source-patch subset: gentle fair
+# sleepers off, VM_MAX_READAHEAD 128 -> 512, and bootloader-state
+# flags filtered from /proc/cmdline. Audit: Westwood, BBR (default),
+# FQ and simple_gpu_algorithm are already in the defconfig; SuSFS
+# and frandom are absent from this tree and are not forced in;
+# CPU/GPU/slimbus overclock and the userspace thermal governor
+# default stay deferred (voltage/thermal risk needs its own cycle).
 name: Build Zryth Kernel - G9600 (starqltechn)
 
 "on":
@@ -412,6 +417,125 @@ jobs:
             kernel/reboot.c kernel/sys.c drivers/input/input.c \
             | tee hook-check.txt
 
+
+      # v6 source tweaks (idempotent, fail-loud anchors checked
+      # against this tree):
+      # - Gentle fair sleepers off (Anarchy): sleepers no longer get
+      #   only 50% of their service deficit, favouring latency.
+      # - VM_MAX_READAHEAD 128 -> 512 KB (Anarchy readahead 512).
+      # - Bootloader-state flags (verifiedbootstate, warranty_bit,
+      #   flash.locked, veritymode) filtered from /proc/cmdline
+      #   (Andrey "hide bootloader flags"); the real command line
+      #   used by init is untouched, only the proc view is filtered.
+      - name: Apply v6 source tweaks (scheduler, readahead, cmdline)
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import pathlib, sys
+
+          def patch(path, old, new, marker):
+              text = pathlib.Path(path).read_text()
+              if marker in text:
+                  print(f"ok (present): {path} {marker[:50]}")
+                  return
+              if text.count(old) != 1:
+                  sys.exit(f"ERROR: anchor not found exactly once in {path}: {old[:70]!r}")
+              pathlib.Path(path).write_text(text.replace(old, new, 1))
+              print(f"patched: {path}")
+
+          patch("kernel/sched/features.h",
+                "SCHED_FEAT(GENTLE_FAIR_SLEEPERS, true)",
+                "SCHED_FEAT(GENTLE_FAIR_SLEEPERS, false)",
+                "SCHED_FEAT(GENTLE_FAIR_SLEEPERS, false)")
+
+          patch("include/linux/mm.h",
+                "#define VM_MAX_READAHEAD\t128\t/* kbytes */",
+                "#define VM_MAX_READAHEAD\t512\t/* kbytes */",
+                "#define VM_MAX_READAHEAD\t512")
+
+          patch("fs/proc/cmdline.c",
+                "#include <linux/fs.h>\n"
+                "#include <linux/init.h>\n"
+                "#include <linux/proc_fs.h>\n"
+                "#include <linux/seq_file.h>\n",
+                "#include <linux/fs.h>\n"
+                "#include <linux/init.h>\n"
+                "#include <linux/kernel.h>\n"
+                "#include <linux/proc_fs.h>\n"
+                "#include <linux/seq_file.h>\n"
+                "#include <linux/slab.h>\n"
+                "#include <linux/string.h>\n",
+                "zryth_cmdline_filtered")
+
+          patch("fs/proc/cmdline.c",
+                "static int cmdline_proc_show(struct seq_file *m, void *v)\n"
+                "{\n"
+                "\tseq_printf(m, \"%s\\n\", saved_command_line);\n"
+                "\treturn 0;\n"
+                "}\n",
+                "/* Zryth: hide bootloader-state flags from /proc/cmdline. */\n"
+                "static const char * const zryth_hidden_flags[] = {\n"
+                "\t\"androidboot.verifiedbootstate=\",\n"
+                "\t\"androidboot.warranty_bit=\",\n"
+                "\t\"androidboot.flash.locked=\",\n"
+                "\t\"androidboot.veritymode=\",\n"
+                "};\n"
+                "\n"
+                "static char *zryth_cmdline_filtered(void)\n"
+                "{\n"
+                "\tchar *base, *copy, *out, *token;\n"
+                "\tsize_t len = strlen(saved_command_line) + 1;\n"
+                "\n"
+                "\tbase = kmalloc(len, GFP_KERNEL);\n\tcopy = base;\n"
+                "\tout = kmalloc(len, GFP_KERNEL);\n"
+                "\tif (!base || !out) {\n"
+                "\t\tkfree(base);\n"
+                "\t\tkfree(out);\n"
+                "\t\treturn NULL;\n"
+                "\t}\n"
+                "\tmemcpy(base, saved_command_line, len);\n"
+                "\tout[0] = '\\0';\n"
+                "\twhile ((token = strsep(&copy, \" \")) != NULL) {\n"
+                "\t\tbool hide = false;\n"
+                "\t\tint i;\n"
+                "\n"
+                "\t\tif (!*token)\n"
+                "\t\t\tcontinue;\n"
+                "\t\tfor (i = 0; i < ARRAY_SIZE(zryth_hidden_flags); i++) {\n"
+                "\t\t\tif (!strncmp(token, zryth_hidden_flags[i],\n"
+                "\t\t\t\t     strlen(zryth_hidden_flags[i]))) {\n"
+                "\t\t\t\thide = true;\n"
+                "\t\t\t\tbreak;\n"
+                "\t\t\t}\n"
+                "\t\t}\n"
+                "\t\tif (hide)\n"
+                "\t\t\tcontinue;\n"
+                "\t\tif (out[0])\n"
+                "\t\t\tstrlcat(out, \" \", len);\n"
+                "\t\tstrlcat(out, token, len);\n"
+                "\t}\n"
+                "\tkfree(base);\n"
+                "\treturn out;\n"
+                "}\n"
+                "\n"
+                "static int cmdline_proc_show(struct seq_file *m, void *v)\n"
+                "{\n"
+                "\tchar *filtered = zryth_cmdline_filtered();\n"
+                "\n"
+                "\tseq_printf(m, \"%s\\n\",\n"
+                "\t\t   filtered ? filtered : saved_command_line);\n"
+                "\tkfree(filtered);\n"
+                "\treturn 0;\n"
+                "}\n",
+                "zryth_cmdline_filtered(void)")
+          print("v6 source tweaks OK.")
+          PYEOF
+          grep -q "SCHED_FEAT(GENTLE_FAIR_SLEEPERS, false)" kernel/sched/features.h
+          grep -q "VM_MAX_READAHEAD" include/linux/mm.h
+          grep -A0 "define VM_MAX_READAHEAD" include/linux/mm.h | grep -q "512"
+          grep -q "zryth_hidden_flags" fs/proc/cmdline.c
+          echo "v6 anchors verified"
+
       - name: Configure kernel (KSU, zRAM, ROM compatibility, LOCALVERSION)
         run: |
           set -euo pipefail
@@ -676,6 +800,16 @@ jobs:
             echo "::error::clang Cortex-A75 tuning missing from top Makefile"
             exit 1; }
           echo "OK Makefile -O3 + clang Cortex-A75 tuning present"
+          echo "== v6 already-present reference features =="
+          for c in CONFIG_TCP_CONG_WESTWOOD=y CONFIG_TCP_CONG_BBR=y \
+                   CONFIG_DEFAULT_BBR=y 'CONFIG_DEFAULT_TCP_CONG="bbr"' \
+                   CONFIG_NET_SCH_FQ=y CONFIG_SIMPLE_GPU_ALGORITHM=y \
+                   CONFIG_SS_VIBRATOR=y; do
+            grep -qx "$c" "$OUT_DIR/.config" || {
+              echo "::error::$c missing from .config after olddefconfig"
+              exit 1; }
+            echo "OK $c"
+          done
 
       - name: Build kernel
         run: |
@@ -804,7 +938,8 @@ jobs:
             - BakaSU (formerly ReSukiSU) built-in, manual hooks, pinned at `${{ env.RESUKISU_REF }}`
             - zRAM enabled (default algorithm lz4kd)
             - ROM-compatibility variant: Samsung service-facing stack and dm-verity FEC matched to the AospKSU kernel the current ROM requires; root-blocking enforcers (RKP/KDP, DEFEX, FIVE, PROCA) stay off
-            - v5: anxiety as default I/O scheduler and swap-in readahead on; -O3/Cortex-A75 compiler tuning, BORE and large dirty buffer were already in the tree and are now verified in CI
+            - v5: anxiety as default I/O scheduler and swap-in readahead on
+            - v6: gentle fair sleepers off, VM_MAX_READAHEAD 512 KB, bootloader-state flags filtered from /proc/cmdline; Westwood/BBR/FQ/simple_gpu_algorithm already present and verified in CI. SuSFS/frandom absent from this tree, not forced; clock/GPU overclock deferred
 
             ### Install (TWRP)
             1. Back up the **boot** partition in TWRP first
