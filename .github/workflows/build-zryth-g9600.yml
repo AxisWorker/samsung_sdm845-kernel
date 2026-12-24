@@ -265,6 +265,47 @@ jobs:
             cat susfs-inline.log
             rm -rf susfs-patches
           fi
+          # Run #10 fix: with --fuzz=3 the copy_mnt_ns hunk landed
+          # in do_mount() on this Samsung tree (the RKP_NS_PROT
+          # ifdef between copy_flags and copy_tree breaks the patch
+          # context), leaving copy_flags undeclared there and the
+          # else-if chain broken. Move the block deterministically
+          # into copy_mnt_ns(); idempotent, fail-loud.
+          python3 - <<'PYEOF'
+          import pathlib, sys
+          p = pathlib.Path("fs/namespace.c")
+          text = p.read_text()
+          block = ("#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                   "\tcopy_flags |= CL_COPY_MNT_NS;\n"
+                   "#endif\n")
+          misplaced = ("\telse if (flags & (MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE))\n"
+                       "\t\tretval = do_change_type(&path, flags);\n"
+                       + block +
+                       "\telse if (flags & MS_MOVE)\n")
+          correct_anchor = ("\tcopy_flags = CL_COPY_UNBINDABLE | CL_EXPIRE;\n"
+                            "\tif (user_ns != ns->user_ns)\n"
+                            "\t\tcopy_flags |= CL_SHARED_TO_SLAVE | CL_UNPRIVILEGED;\n")
+          if misplaced in text:
+              if text.count(misplaced) != 1:
+                  sys.exit("ERROR: misplaced CL_COPY_MNT_NS block not unique")
+              text = text.replace(misplaced,
+                  "\telse if (flags & (MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE))\n"
+                  "\t\tretval = do_change_type(&path, flags);\n"
+                  "\telse if (flags & MS_MOVE)\n", 1)
+              print("removed misplaced CL_COPY_MNT_NS block from do_mount")
+          if correct_anchor + block not in text:
+              if text.count(correct_anchor) != 1:
+                  sys.exit("ERROR: copy_mnt_ns copy_flags anchor not found once")
+              if block in text:
+                  sys.exit("ERROR: CL_COPY_MNT_NS block present in unexpected place")
+              text = text.replace(correct_anchor, correct_anchor + block, 1)
+              print("inserted CL_COPY_MNT_NS in copy_mnt_ns")
+          p.write_text(text)
+          text = p.read_text()
+          if text.count(block) != 1 or correct_anchor + block not in text:
+              sys.exit("ERROR: CL_COPY_MNT_NS not exactly once in copy_mnt_ns")
+          print("fs/namespace.c OK: CL_COPY_MNT_NS in copy_mnt_ns only")
+          PYEOF
           # The inline script only patches kernel/sys.c when it finds
           # ksu_handle_setresuid under drivers/kernelsu/; verify and
           # apply the same insertion deterministically if it skipped.
@@ -756,6 +797,10 @@ jobs:
 
       - name: Build kernel
         run: |
+          # GitHub's default shell runs with -e; without set +e the
+          # step exited at the failing make before printing the log
+          # tail (run #10). Exit status is handled explicitly below.
+          set +e
           set -uo pipefail
           # Same build line as the compiling PR #1 recipe, including
           # headers_install before the image build.
