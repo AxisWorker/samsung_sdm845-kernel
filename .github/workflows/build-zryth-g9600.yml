@@ -1,7 +1,7 @@
 # Zryth Kernel - Galaxy S9 SM-G9600 (starqltechn / sdm845)
 #
 # Builds this repository itself, integrates BakaSU (formerly ReSukiSU)
-# in manual-hook mode for this non-GKI 4.9 kernel, verifies the KSU and
+# in SuSFS inline-hook mode for this non-GKI 4.9 kernel, verifies the KSU and
 # zRAM configuration plus the hook symbols in the final kernel, and
 # packages an AnyKernel3 ZIP for TWRP.
 #
@@ -34,6 +34,11 @@
 # and frandom are absent from this tree and are not forced in;
 # CPU/GPU/slimbus overclock and the userspace thermal governor
 # default stay deferred (voltage/thermal risk needs its own cycle).
+# v7 is SuSFS-only on top of the device-verified v6: SuSFS v2.4.0
+# kernel-side backport plus inline hooks (pinned JackA1ltman
+# NonGKI_Kernel_Build_2nd), replacing the manual hooks. Nothing
+# else changes: defconfig, Samsung stack, anxiety, zRAM, BakaSU
+# pin and toolchain are exactly as in v6.
 name: Build Zryth Kernel - G9600 (starqltechn)
 
 "on":
@@ -151,7 +156,7 @@ jobs:
           fi
           # Hard checks: without these, CONFIG_KSU does not even exist.
           test -f drivers/kernelsu/Kconfig
-          test -f drivers/kernelsu/tools/manual_hook_check.mk
+          test -f drivers/kernelsu/tools/inline_hook_check.mk
           grep -q "kernelsu" drivers/Makefile
           grep -q "drivers/kernelsu/Kconfig" drivers/Kconfig
           echo "BakaSU HEAD: $(git -C KernelSU rev-parse HEAD)"
@@ -160,263 +165,174 @@ jobs:
             exit 1
           fi
 
-      # Manual hooks for BakaSU at the pinned ref, following its
-      # manual-integrate reference for a 4.9 tree. The auto hooks
-      # (LSM setuid, LSM initrc, input handler) are disabled in the
-      # config step below, so every hook is explicit in the source and
-      # verified by BakaSU's manual_hook_check.mk, which is
-      # all-or-nothing: one missing or incompatible hook stops the
-      # build. Anchors were checked against this tree; if an anchor
-      # does not match, this step fails loudly instead of producing a
-      # kernel the manager cannot detect.
-      - name: Apply BakaSU manual hooks (non-GKI 4.9, idempotent)
+      # v7: SuSFS-only step on top of the verified v6. The pinned
+      # BakaSU declares no backward compatibility with old SuSFS, so
+      # the official kernel-4.9 patch (v1.5.5, stale since 2025) is
+      # NOT used. Instead: JackA1ltman's non-GKI backport, pinned by
+      # commit: susfs_patch_to_4.9.patch (SuSFS v2.4.0, kernel side)
+      # plus susfs_inline_hook_patches.sh (inline hooks). Order
+      # matters: the inline script skips files that already contain
+      # ksu_handle, so it runs on the clean tree with NO manual-hook
+      # patcher before it. CONFIG_KSU_SUSFS is a choice alternative
+      # to CONFIG_KSU_MANUAL_HOOK in the pinned BakaSU Kconfig; the
+      # config step selects it and turns manual/tracepoint off.
+      # Locally verified against this branch's real sources: the
+      # patch applies with --fuzz=3 except one whitespace-only hunk
+      # in fs/proc/task_mmu.c (this Samsung tree has no
+      # jit-zygote-cache block), and the cmdline spoof block lands
+      # inside zryth_cmdline_filtered() and is moved deterministically
+      # into cmdline_proc_show() below, keeping the v6 flag filter.
+      - name: Apply SuSFS v2.4.0 patch and inline hooks (v7)
         run: |
           set -euo pipefail
+          SUSFS_REPO=https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd.git
+          SUSFS_REF=9cf4a5cf8598f4ed0cb4ecf3513702eaf0d32a4b
+          if [ -f fs/susfs.c ] && grep -q "CONFIG_KSU_SUSFS" fs/Makefile; then
+            echo "SuSFS already applied; skipping patch step."
+          else
+            rm -rf susfs-patches
+            git clone --filter=blob:none "$SUSFS_REPO" susfs-patches
+            git -C susfs-patches checkout --detach "$SUSFS_REF"
+            test "$(git -C susfs-patches rev-parse HEAD)" = "$SUSFS_REF"
+            PATCH=susfs-patches/Patches/Patch/susfs_patch_to_4.9.patch
+            INLINE=susfs-patches/Patches/susfs_inline_hook_patches.sh
+            test -s "$PATCH"
+            test -s "$INLINE"
+            grep -q 'SUSFS_VERSION "v2.4.0"' "$PATCH"
+            # Kernel-side patch. --fuzz=3 is required on this Samsung
+            # tree (include-line context differs); the only tolerated
+            # reject is the whitespace-only task_mmu hunk verified
+            # locally. Anything else fails the build loudly.
+            patch -p1 --fuzz=3 < "$PATCH" > susfs-patch.log 2>&1 || true
+            cat susfs-patch.log
+            REJECTS="$(find . -path ./susfs-patches -prune -o -name '*.rej' -print)"
+            for rej in $REJECTS; do
+              if [ "$rej" != "./fs/proc/task_mmu.c.rej" ] || \
+                 ! grep -q "jit-zygote-cache" "$rej"; then
+                echo "::error::Unexpected SuSFS patch reject: $rej"
+                cat "$rej"
+                exit 1
+              fi
+              echo "Tolerated whitespace-only reject: $rej"
+            done
+            find . -path ./susfs-patches -prune -o \
+              \( -name '*.rej' -o -name '*.orig' \) -exec rm -f {} +
+            test -s fs/susfs.c
+            test -s include/linux/susfs.h
+            test -s include/linux/susfs_def.h
+            grep -q 'SUSFS_VERSION "v2.4.0"' include/linux/susfs.h
+            grep -q "obj-\$(CONFIG_KSU_SUSFS) += susfs.o" fs/Makefile
+            # Move the cmdline spoof block out of
+            # zryth_cmdline_filtered() (no seq_file there) into
+            # cmdline_proc_show(), before the v6 filtered view.
+            python3 - <<'PYEOF'
+          import pathlib, sys
+          p = pathlib.Path("fs/proc/cmdline.c")
+          text = p.read_text()
+          block = ("#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n"
+                   "\tif (static_branch_likely(&susfs_is_fake_cmdline_or_bootconfig_buffer_set)) {\n"
+                   "\t\tsusfs_spoof_cmdline_or_bootconfig(m);\n"
+                   "\t\tseq_putc(m, '\\n');\n"
+                   "\t\treturn 0;\n"
+                   "\t}\n"
+                   "#endif\n")
+          if block in text and "zryth_cmdline_filtered(void)\n{\n\tchar *base" in text:
+              # Only move it if it sits before cmdline_proc_show.
+              if text.index(block) < text.index("static int cmdline_proc_show"):
+                  text = text.replace(block, "", 1)
+                  anchor = ("static int cmdline_proc_show(struct seq_file *m, void *v)\n"
+                            "{\n"
+                            "\tchar *filtered = zryth_cmdline_filtered();\n")
+                  if text.count(anchor) != 1:
+                      sys.exit("ERROR: cmdline_proc_show anchor not found once")
+                  text = text.replace(anchor,
+                      "static int cmdline_proc_show(struct seq_file *m, void *v)\n"
+                      "{\n"
+                      "\tchar *filtered;\n" + block +
+                      "\tfiltered = zryth_cmdline_filtered();\n", 1)
+                  p.write_text(text)
+                  print("moved SuSFS cmdline spoof into cmdline_proc_show")
+          text = p.read_text()
+          show = text[text.index("static int cmdline_proc_show"):]
+          if "susfs_spoof_cmdline_or_bootconfig(m)" not in show:
+              sys.exit("ERROR: SuSFS cmdline spoof missing in cmdline_proc_show")
+          if "zryth_hidden_flags" not in text:
+              sys.exit("ERROR: v6 cmdline flag filter lost")
+          print("cmdline.c OK: SuSFS spoof + v6 filter coexist")
+          PYEOF
+            # Inline hooks on the clean (manual-hook-free) tree.
+            bash "$INLINE" > susfs-inline.log 2>&1
+            cat susfs-inline.log
+            rm -rf susfs-patches
+          fi
+          # The inline script only patches kernel/sys.c when it finds
+          # ksu_handle_setresuid under drivers/kernelsu/; verify and
+          # apply the same insertion deterministically if it skipped.
           python3 - <<'PYEOF'
           import pathlib, sys
-
-          # (file, declaration marker, exact anchor, text inserted before it)
-          DECL = [
-            ("fs/exec.c", "ksu_handle_post_execveat",
-             "/*\n * sys_execve() executes a new program.\n */\n"
-             "static int do_execveat_common",
-             "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-             "__attribute__((hot))\n"
-             "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n"
-             "\t\t\t\tvoid *argv, void *envp, int *flags);\n"
-             "__attribute__((hot))\n"
-             "extern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr,\n"
-             "\t\t\t\tvoid *argv, void *envp, int *flags, int *retval);\n"
-             "#endif\n\n"),
-            ("fs/open.c", "ksu_handle_faccessat",
-             "/*\n * access() needs to use the real uid/gid",
-             "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-             "__attribute__((hot))\n"
-             "extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,\n"
-             "\t\t\t\tint *mode, int *flags);\n"
-             "#endif\n\n"),
-            ("fs/stat.c", "ksu_handle_newfstat_ret",
-             "#if !defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_SYS_NEWFSTATAT)",
-             "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-             "__attribute__((hot))\n"
-             "extern int ksu_handle_stat(int *dfd, const char __user **filename_user,\n"
-             "\t\t\t\tint *flags);\n"
-             "extern void ksu_handle_newfstat_ret(unsigned int *fd,\n"
-             "\t\t\t\tstruct stat __user **statbuf_ptr);\n"
-             "#if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)\n"
-             "extern void ksu_handle_fstat64_ret(unsigned long *fd,\n"
-             "\t\t\t\tstruct stat64 __user **statbuf_ptr);\n"
-             "#endif\n"
-             "#endif\n\n"),
-            ("fs/read_write.c", "ksu_handle_sys_read",
-             "SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)",
-             "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-             "extern bool ksu_init_rc_hook __read_mostly;\n"
-             "extern __attribute__((cold)) int ksu_handle_sys_read(unsigned int fd,\n"
-             "\t\t\t\tchar __user **buf_ptr, size_t *count_ptr);\n"
-             "#endif\n\n"),
-            ("kernel/reboot.c", "ksu_handle_sys_reboot",
-             "SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,",
-             "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-             "extern int ksu_handle_sys_reboot(int magic1, int magic2,\n"
-             "\t\t\t\tunsigned int cmd, void __user **arg);\n"
-             "#endif\n\n"),
-            ("kernel/sys.c", "ksu_handle_setresuid",
-             "/*\n * This function implements a generic ability to update ruid, euid,\n"
-             " * and suid.  This allows you to implement the 4.4 compatible seteuid().\n"
-             " */\n"
-             "SYSCALL_DEFINE3(setresuid, uid_t, ruid, uid_t, euid, uid_t, suid)",
-             "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-             "extern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);\n"
-             "#endif\n\n"),
-            ("drivers/input/input.c", "ksu_handle_input_handle_event",
-             "void input_event(struct input_dev *dev,",
-             "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-             "extern bool ksu_input_hook __read_mostly;\n"
-             "extern __attribute__((cold)) int ksu_handle_input_handle_event(\n"
-             "\t\t\tunsigned int *type, unsigned int *code, int *value);\n"
-             "#endif\n\n"),
-          ]
-
-          # (file, call marker, expected call count, exact anchor, replacement)
-          # The anchor is kept inside the replacement. An anchor may occur
-          # more than once (the two vfs_fstatat call sites); every
-          # occurrence is patched and the count is verified.
-          CALLS = [
-            ("fs/exec.c", "\tksu_handle_execveat(&fd", 1,
-             "\tif (IS_ERR(filename))\n\t\treturn PTR_ERR(filename);\n",
-             "\tif (IS_ERR(filename))\n\t\treturn PTR_ERR(filename);\n\n"
-             "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-             "\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n"
-             "#endif\n"),
-            ("fs/exec.c", "\tksu_handle_post_execveat(&fd", 2,
-             "\tfree_bprm(bprm);\n\tkfree(pathbuf);\n\tputname(filename);\n",
-             "\tfree_bprm(bprm);\n\tkfree(pathbuf);\n"
-             "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-             "\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n"
-             "#endif\n"
-             "\tputname(filename);\n"),
-            ("fs/exec.c", "\tksu_handle_post_execveat(&fd", 2,
-             "out_ret:\n\tputname(filename);\n\treturn retval;\n}\n\n"
-             "int do_execve(struct filename *filename,",
-             "out_ret:\n"
-             "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-             "\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n"
-             "#endif\n"
-             "\tputname(filename);\n\treturn retval;\n}\n\n"
-             "int do_execve(struct filename *filename,"),
-            ("fs/open.c", "\tksu_handle_faccessat(&dfd", 1,
-             "SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)\n"
-             "{\n"
-             "\tconst struct cred *old_cred;\n"
-             "\tstruct cred *override_cred;\n"
-             "\tstruct path path;\n"
-             "\tstruct inode *inode;\n"
-             "\tstruct vfsmount *mnt;\n"
-             "\tint res;\n"
-             "\tunsigned int lookup_flags = LOOKUP_FOLLOW;\n",
-             "SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)\n"
-             "{\n"
-             "\tconst struct cred *old_cred;\n"
-             "\tstruct cred *override_cred;\n"
-             "\tstruct path path;\n"
-             "\tstruct inode *inode;\n"
-             "\tstruct vfsmount *mnt;\n"
-             "\tint res;\n"
-             "\tunsigned int lookup_flags = LOOKUP_FOLLOW;\n\n"
-             "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-             "\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n"
-             "#endif\n"),
-            ("fs/stat.c", "\tksu_handle_stat(&dfd", 2,
-             "\tstruct kstat stat;\n\tint error;\n\n"
-             "\terror = vfs_fstatat(dfd, filename, &stat, flag);",
-             "\tstruct kstat stat;\n\tint error;\n\n"
-             "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-             "\tksu_handle_stat(&dfd, &filename, &flag);\n"
-             "#endif\n\n"
-             "\terror = vfs_fstatat(dfd, filename, &stat, flag);"),
-            ("fs/stat.c", "\tksu_handle_newfstat_ret(&fd", 1,
-             "\tif (!error)\n\t\terror = cp_new_stat(&stat, statbuf);\n\n"
-             "\treturn error;\n}\n\nSYSCALL_DEFINE4(readlinkat",
-             "\tif (!error)\n\t\terror = cp_new_stat(&stat, statbuf);\n\n"
-             "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-             "\tksu_handle_newfstat_ret(&fd, &statbuf);\n"
-             "#endif\n\n"
-             "\treturn error;\n}\n\nSYSCALL_DEFINE4(readlinkat"),
-            ("fs/stat.c", "\tksu_handle_fstat64_ret(&fd", 1,
-             "\tif (!error)\n\t\terror = cp_new_stat64(&stat, statbuf);\n\n"
-             "\treturn error;\n}\n\nSYSCALL_DEFINE4(fstatat64",
-             "\tif (!error)\n\t\terror = cp_new_stat64(&stat, statbuf);\n\n"
-             "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-             "\tksu_handle_fstat64_ret(&fd, &statbuf);\n"
-             "#endif\n\n"
-             "\treturn error;\n}\n\nSYSCALL_DEFINE4(fstatat64"),
-            ("fs/read_write.c", "\t\tksu_handle_sys_read(fd", 1,
-             "\tstruct fd f = fdget_pos(fd);\n\tssize_t ret = -EBADF;\n"
-             "\tloff_t pos;\n\n\tif (f.file) {",
-             "\tstruct fd f = fdget_pos(fd);\n\tssize_t ret = -EBADF;\n"
-             "\tloff_t pos;\n\n"
-             "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-             "\tif (unlikely(ksu_init_rc_hook))\n"
-             "\t\tksu_handle_sys_read(fd, &buf, &count);\n"
-             "#endif\n\n"
-             "\tif (f.file) {"),
-            ("kernel/reboot.c", "\tksu_handle_sys_reboot(magic1", 1,
-             "\tchar buffer[256];\n\tint ret = 0;\n",
-             "\tchar buffer[256];\n\tint ret = 0;\n\n"
-             "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-             "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n"
-             "#endif\n"),
-            ("kernel/sys.c", "\t(void)ksu_handle_setresuid(ruid", 1,
-             "\tkruid = make_kuid(ns, ruid);\n"
-             "\tkeuid = make_kuid(ns, euid);\n"
-             "\tksuid = make_kuid(ns, suid);\n",
-             "\tkruid = make_kuid(ns, ruid);\n"
-             "\tkeuid = make_kuid(ns, euid);\n"
-             "\tksuid = make_kuid(ns, suid);\n\n"
-             "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-             "\t(void)ksu_handle_setresuid(ruid, euid, suid);\n"
-             "#endif\n"),
-            ("drivers/input/input.c", "\t\tksu_handle_input_handle_event(&type", 1,
-             "\tunsigned long flags;\n\tint idx;\n",
-             "\tunsigned long flags;\n\tint idx;\n\n"
-             "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-             "\tif (unlikely(ksu_input_hook))\n"
-             "\t\tksu_handle_input_handle_event(&type, &code, &value);\n"
-             "#endif\n"),
-          ]
-
+          p = pathlib.Path("kernel/sys.c")
+          text = p.read_text()
+          if "ksu_handle_setresuid" not in text:
+              decl_anchor = "SYSCALL_DEFINE3(setresuid, uid_t, ruid, uid_t, euid, uid_t, suid)\n"
+              if text.count(decl_anchor) != 1:
+                  sys.exit("ERROR: setresuid anchor not found once")
+              text = text.replace(decl_anchor,
+                  "#ifdef CONFIG_KSU\n"
+                  "extern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);\n"
+                  "#endif\n\n" + decl_anchor, 1)
+              head, tail = text.split(decl_anchor, 1)
+              call_anchor = "\tif ((ruid != (uid_t) -1) && !uid_valid(kruid))\n"
+              if call_anchor not in tail:
+                  sys.exit("ERROR: setresuid body anchor not found")
+              tail = tail.replace(call_anchor,
+                  "#ifdef CONFIG_KSU_SUSFS\n"
+                  "\tif (ksu_handle_setresuid(ruid, euid, suid)) {\n"
+                  "\t\tpr_info(\"Something wrong with ksu_handle_setresuid()\\n\");\n"
+                  "\t}\n"
+                  "#endif\n" + call_anchor, 1)
+              p.write_text(head + decl_anchor + tail)
+              print("inserted ksu_handle_setresuid hook (script had skipped)")
+          print("kernel/sys.c setresuid hook present")
+          PYEOF
+          # Fail-loud verification mirroring BakaSU's
+          # inline_hook_check.mk at the pinned ref.
+          python3 - <<'PYEOF'
+          import pathlib, sys
           def load(path):
               return pathlib.Path(path).read_text()
-
-          def save(path, text):
-              pathlib.Path(path).write_text(text)
-              print(f"patched: {path}")
-
-          # Migrate a tree that still carries the v1 guard name. BakaSU
-          # rejects ksu_vfs_read_hook as an incompatible hook; the
-          # current guard is ksu_init_rc_hook.
-          text = load("fs/read_write.c")
-          if "ksu_vfs_read_hook" in text:
-              save("fs/read_write.c", text.replace("ksu_vfs_read_hook",
-                                                   "ksu_init_rc_hook"))
-              print("migrated legacy ksu_vfs_read_hook guard")
-
-          for path, marker, anchor, insert in DECL:
-              text = load(path)
-              if marker in text:
-                  print(f"ok (declaration present): {path} {marker}")
-                  continue
-              if text.count(anchor) != 1:
-                  sys.exit(f"ERROR: declaration anchor not found exactly once "
-                           f"in {path}: {anchor[:70]!r}")
-              save(path, text.replace(anchor, insert + anchor, 1))
-
-          for path, marker, expected, anchor, replacement in CALLS:
-              text = load(path)
-              if text.count(marker) >= expected:
-                  print(f"ok (call present): {path} {marker.strip()}")
-                  continue
-              found = text.count(anchor)
-              if found == 0:
-                  sys.exit(f"ERROR: call anchor not found in {path} "
-                           f"for {marker.strip()}")
-              if found > expected:
-                  sys.exit(f"ERROR: call anchor matches {found} places in "
-                           f"{path} for {marker.strip()}, expected "
-                           f"{expected}; refusing to patch ambiguous sites")
-              save(path, text.replace(anchor, replacement))
-
-          # Final verification against BakaSU's checker requirements.
           REQUIRED = [
-              ("fs/exec.c", "ksu_handle_execveat"),
-              ("fs/exec.c", "ksu_handle_post_execveat"),
-              ("fs/open.c", "ksu_handle_faccessat"),
-              ("fs/stat.c", "ksu_handle_stat"),
-              ("fs/stat.c", "ksu_handle_newfstat_ret"),
-              ("fs/stat.c", "ksu_handle_fstat64_ret"),
-              ("fs/read_write.c", "ksu_handle_sys_read"),
-              ("kernel/reboot.c", "ksu_handle_sys_reboot"),
               ("kernel/sys.c", "ksu_handle_setresuid"),
+              ("fs/exec.c", "ksu_handle_execveat"),
+              ("fs/open.c", "ksu_handle_faccessat"),
+              ("fs/read_write.c", "ksu_handle_sys_read"),
+              ("fs/stat.c", "ksu_handle_stat"),
+              ("fs/stat.c", "ksu_handle_vfs_fstat"),
+              ("kernel/reboot.c", "ksu_handle_sys_reboot"),
               ("drivers/input/input.c", "ksu_handle_input_handle_event"),
           ]
           INCOMPATIBLE = [
               ("fs/read_write.c", "ksu_vfs_read_hook"),
-              ("security/selinux/hooks.c", "is_ksu_transition"),
-              ("security/security.c", "ksu_handle_rename"),
+              ("drivers/input/input.c", "ksu_input_hook"),
+              ("fs/exec.c", "ksu_execveat_hook"),
+              ("fs/read_write.c", "ksu_init_rc_hook"),
+              ("fs/stat.c", "ksu_init_rc_hook"),
           ]
           for path, name in REQUIRED:
               if name not in load(path):
-                  sys.exit(f"ERROR: required hook {name} missing in {path}")
+                  sys.exit(f"ERROR: required inline hook {name} missing in {path}")
           for path, name in INCOMPATIBLE:
               if name in load(path):
                   sys.exit(f"ERROR: incompatible hook {name} present in {path}")
-          print("Manual hooks OK.")
+          for path in ["fs/exec.c", "fs/open.c", "fs/stat.c",
+                       "fs/read_write.c", "kernel/sys.c",
+                       "kernel/reboot.c", "drivers/input/input.c"]:
+              if "CONFIG_KSU_MANUAL_HOOK" in load(path):
+                  sys.exit(f"ERROR: manual-hook guard left in {path}")
+          print("SuSFS inline hooks OK.")
           PYEOF
           grep -rn "ksu_handle_" fs/exec.c fs/open.c fs/stat.c fs/read_write.c \
             kernel/reboot.c kernel/sys.c drivers/input/input.c \
             | tee hook-check.txt
-
 
       # v6 source tweaks (idempotent, fail-loud anchors checked
       # against this tree):
@@ -563,16 +479,32 @@ jobs:
           make ARCH=arm64 CC=clang LLVM=1 O="$OUT_DIR" "$DEFCONFIG"
 
           CFG="scripts/config --file $OUT_DIR/.config"
-          # BakaSU built-in, manual hooks, every hook explicit in the
-          # source: the LSM/input-handler auto hooks stay off so the
-          # checker verifies the manual calls above. SUSFS stays off:
-          # it needs kernel-side SUSFS patches this tree does not have.
+          # BakaSU built-in with SuSFS inline hooks (v7). The hook
+          # method is a Kconfig choice in the pinned BakaSU:
+          # KSU_SUSFS replaces KSU_MANUAL_HOOK (they cannot coexist)
+          # and the tracepoint default stays off on this 4.9 tree.
+          # The manual-hook auto hooks depend on KSU_MANUAL_HOOK, so
+          # they are inert; disabled explicitly anyway. SuSFS
+          # features restated (Kconfig default y) so olddefconfig
+          # dropping any of them fails verification below.
+          # HIDE_KSU_SUSFS_SYMBOLS stays off (default n) so the
+          # System.map symbol verification remains meaningful.
           $CFG --enable KSU
-          $CFG --enable KSU_MANUAL_HOOK
+          $CFG --enable KSU_SUSFS
+          $CFG --disable KSU_MANUAL_HOOK
+          $CFG --disable KSU_TRACEPOINT_HOOK
           $CFG --disable KSU_MANUAL_HOOK_AUTO_SETUID_HOOK
           $CFG --disable KSU_MANUAL_HOOK_AUTO_INITRC_HOOK
           $CFG --disable KSU_MANUAL_HOOK_AUTO_INPUT_HOOK
-          $CFG --disable KSU_SUSFS
+          for c in KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT \
+                   KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SPOOF_UNAME \
+                   KSU_SUSFS_ENABLE_LOG \
+                   KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+                   KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP \
+                   KSU_SUSFS_PRIORITY_UID_FILTER; do
+            $CFG --enable "$c"
+          done
+          $CFG --disable KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
           $CFG --disable KSU_DISABLE_MANAGER
           # zRAM/RAM: already enabled in this defconfig (default
           # algorithm "lz4kd"); restate explicitly so it is verifiable.
@@ -719,18 +651,29 @@ jobs:
           make ARCH=arm64 CC=clang LLVM=1 O="$OUT_DIR" olddefconfig
 
           echo "== Effective configuration =="
-          grep -E "^CONFIG_(KSU|KSU_MANUAL_HOOK|ZRAM|ZSMALLOC|SWAP|LOCALVERSION)" \
+          grep -E "^CONFIG_(KSU|ZRAM|ZSMALLOC|SWAP|LOCALVERSION)" \
             "$OUT_DIR/.config" || true
-          for c in CONFIG_KSU=y CONFIG_KSU_MANUAL_HOOK=y CONFIG_ZRAM=y \
-                   CONFIG_ZSMALLOC=y CONFIG_SWAP=y; do
+          for c in CONFIG_KSU=y CONFIG_KSU_SUSFS=y \
+                   CONFIG_KSU_SUSFS_SUS_PATH=y \
+                   CONFIG_KSU_SUSFS_SUS_MOUNT=y \
+                   CONFIG_KSU_SUSFS_SUS_KSTAT=y \
+                   CONFIG_KSU_SUSFS_SPOOF_UNAME=y \
+                   CONFIG_KSU_SUSFS_ENABLE_LOG=y \
+                   CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y \
+                   CONFIG_KSU_SUSFS_OPEN_REDIRECT=y \
+                   CONFIG_KSU_SUSFS_SUS_MAP=y \
+                   CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y \
+                   CONFIG_ZRAM=y CONFIG_ZSMALLOC=y CONFIG_SWAP=y; do
             grep -qx "$c" "$OUT_DIR/.config" || {
               echo "::error::$c missing from .config"; exit 1; }
           done
-          for c in CONFIG_KSU_SUSFS CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK \
+          for c in CONFIG_KSU_MANUAL_HOOK CONFIG_KSU_TRACEPOINT_HOOK \
+                   CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK \
                    CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK \
-                   CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK; do
+                   CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK \
+                   CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS; do
             if grep -qx "${c}=y" "$OUT_DIR/.config"; then
-              echo "::error::${c}=y must stay off for the manual-hook build"
+              echo "::error::${c}=y must stay off for the SuSFS inline-hook build"
               exit 1
             fi
           done
@@ -848,18 +791,18 @@ jobs:
         run: |
           set -euo pipefail
           echo "== Final .config =="
-          for c in CONFIG_KSU=y CONFIG_KSU_MANUAL_HOOK=y CONFIG_ZRAM=y \
+          for c in CONFIG_KSU=y CONFIG_KSU_SUSFS=y CONFIG_ZRAM=y \
                    CONFIG_ZSMALLOC=y CONFIG_SWAP=y; do
             grep -qx "$c" "$OUT_DIR/.config" || {
               echo "::error::$c missing from final .config"; exit 1; }
             echo "OK $c"
           done
           echo "== Hook symbols in System.map =="
-          for s in ksu_handle_execveat ksu_handle_post_execveat \
-                   ksu_handle_faccessat ksu_handle_stat \
-                   ksu_handle_newfstat_ret ksu_handle_fstat64_ret \
+          for s in ksu_handle_execveat ksu_handle_faccessat \
+                   ksu_handle_stat ksu_handle_vfs_fstat \
                    ksu_handle_sys_read ksu_handle_sys_reboot \
-                   ksu_handle_setresuid ksu_handle_input_handle_event; do
+                   ksu_handle_setresuid ksu_handle_input_handle_event \
+                   susfs_init; do
             grep -qw "$s" "$OUT_DIR/System.map" || {
               echo "::error::Symbol $s missing from System.map"; exit 1; }
             echo "OK $s"
@@ -935,11 +878,12 @@ jobs:
           body: |
             ## Zryth Kernel for Galaxy S9 SM-G9600 (starqltechn)
             - Base: 4.9.337, defconfig `${{ env.DEFCONFIG }}`
-            - BakaSU (formerly ReSukiSU) built-in, manual hooks, pinned at `${{ env.RESUKISU_REF }}`
+            - BakaSU (formerly ReSukiSU) built-in, SuSFS v2.4.0 inline hooks, pinned at `${{ env.RESUKISU_REF }}`
             - zRAM enabled (default algorithm lz4kd)
             - ROM-compatibility variant: Samsung service-facing stack and dm-verity FEC matched to the AospKSU kernel the current ROM requires; root-blocking enforcers (RKP/KDP, DEFEX, FIVE, PROCA) stay off
             - v5: anxiety as default I/O scheduler and swap-in readahead on
-            - v6: gentle fair sleepers off, VM_MAX_READAHEAD 512 KB, bootloader-state flags filtered from /proc/cmdline; Westwood/BBR/FQ/simple_gpu_algorithm already present and verified in CI. SuSFS/frandom absent from this tree, not forced; clock/GPU overclock deferred
+            - v6: gentle fair sleepers off, VM_MAX_READAHEAD 512 KB, bootloader-state flags filtered from /proc/cmdline; Westwood/BBR/FQ/simple_gpu_algorithm already present and verified in CI. frandom absent from this tree, not forced; clock/GPU overclock deferred
+            - v7: SuSFS v2.4.0 (kernel-side backport + inline hooks, pinned) replacing manual hooks; everything else identical to the device-verified v6
 
             ### Install (TWRP)
             1. Back up the **boot** partition in TWRP first
