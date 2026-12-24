@@ -22,6 +22,13 @@
 # dm-verity FEC, WLAN region, stack protector) while deliberately
 # keeping the root-blocking enforcers off (see the fragment comments).
 # BakaSU pin, toolchain, defconfig and zRAM are unchanged from v3.
+#
+# v4.1 booted on stock Android 10 with BakaSU detected built-in.
+# v5 adds only the low-risk, config-only subset of the performance
+# tweaks from the XDA reference kernels (Andrey REL11 and Anarchy):
+# most of that list is already in this tree (see the v5 fragment
+# comments), and the rest needs source patches, so it is deferred
+# to later, separate steps instead of being smuggled in here.
 name: Build Zryth Kernel - G9600 (starqltechn)
 
 "on":
@@ -519,6 +526,49 @@ jobs:
           $CFG --enable CC_STACKPROTECTOR
           $CFG --enable CC_STACKPROTECTOR_STRONG
           $CFG --disable CC_STACKPROTECTOR_NONE
+          # ---- v5 safe performance tweaks (config-only subset) ----
+          # Checked against this tree first; most of the reference
+          # list is already present and needs no change:
+          # - Compiler: the top Makefile already builds -pipe -O3
+          #   (unless CC_OPTIMIZE_FOR_SIZE) and, for clang,
+          #   -mcpu=cortex-a75 -march=armv8-a+crc+crypto. The pinned
+          #   Google Clang r596125 therefore already gets the
+          #   Cortex-A75/-O3 tuning the references advertise; adding
+          #   KCFLAGS on top would duplicate it and risk flag-order
+          #   surprises on 4.9, so the toolchain is unchanged. The
+          #   verification below greps the Makefile so this cannot
+          #   silently regress.
+          # - Writeback: CONFIG_LARGE_DIRTY_BUFFER=y is already in
+          #   the defconfig (dirty_background_ratio=5,
+          #   vm_dirty_ratio=20 in mm/page-writeback.c).
+          # - Scheduler: CONFIG_SCHED_BORE=y already in defconfig.
+          # What is actually changed here, via config only:
+          # - Default I/O scheduler cfq -> anxiety. Anxiety is
+          #   already built in (CONFIG_IOSCHED_ANXIETY=y) and the
+          #   Kconfig choice even defaults to it; the defconfig
+          #   overrides it back to cfq. Anxiety prioritizes latency
+          #   for the pending request, matching the references'
+          #   async/latency I/O direction. Runtime-switchable per
+          #   device via /sys/block/*/queue/scheduler if it ever
+          #   misbehaves, so this is easily attributable.
+          # - Swap-in readahead on (Kconfig default y, defconfig
+          #   turned it off): adjacent swap pages are paged in
+          #   together, which suits the compressed-swap setup.
+          $CFG --enable IOSCHED_ANXIETY
+          $CFG --enable DEFAULT_ANXIETY
+          $CFG --disable DEFAULT_CFQ
+          $CFG --enable SWAP_ENABLE_READAHEAD
+          # Deferred, deliberately NOT in v5 (each needs a source
+          # patch or its own test cycle, so none is config-only):
+          # - Readahead 512: VM_MAX_READAHEAD is a compile-time
+          #   constant (128) in include/linux/mm.h.
+          # - frandom: not present in this tree (no drivers/char
+          #   Kconfig/Makefile entry); adding it is a source import.
+          # - Gentle fair sleepers off: SCHED_FEAT(GENTLE_FAIR_
+          #   SLEEPERS, true) in kernel/sched/features.h; only a
+          #   source change or a runtime debugfs toggle changes it.
+          # - SuSFS, CPU/devfreq limit removal, GPU OC/UC, thermal
+          #   governor change, slimbus OC: later separate steps.
           # NOT matched, on purpose:
           # - MACH_STARQLTE_CAN_SINGLE: AospKSU sets it, but it also
           #   ships only CHN Rev14 DTBs, which this tree's DTS
@@ -599,6 +649,33 @@ jobs:
               echo "::warning::${c} did not survive olddefconfig"
             fi
           done
+          echo "== v5 safe performance fragment =="
+          # Hard requirements: the two actual v5 changes, plus the
+          # already-present tuning they rely on, so a future
+          # defconfig/Makefile change cannot silently drop them.
+          for c in CONFIG_IOSCHED_ANXIETY=y CONFIG_DEFAULT_ANXIETY=y \
+                   'CONFIG_DEFAULT_IOSCHED="anxiety"' \
+                   CONFIG_SWAP_ENABLE_READAHEAD=y \
+                   CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y \
+                   CONFIG_LARGE_DIRTY_BUFFER=y CONFIG_SCHED_BORE=y; do
+            grep -qx "$c" "$OUT_DIR/.config" || {
+              echo "::error::$c missing from .config after olddefconfig"
+              exit 1; }
+            echo "OK $c"
+          done
+          if grep -qx "CONFIG_DEFAULT_CFQ=y" "$OUT_DIR/.config"; then
+            echo "::error::CONFIG_DEFAULT_CFQ=y survived; anxiety must be the default I/O scheduler"
+            exit 1
+          fi
+          echo "OK CONFIG_DEFAULT_CFQ off"
+          # Compiler tuning already in the tree (see v5 fragment):
+          # -O3 for non-size builds and Cortex-A75 tuning for clang.
+          grep -q 'KBUILD_CFLAGS   += -pipe -O3' Makefile || {
+            echo "::error::-O3 flag missing from top Makefile"; exit 1; }
+          grep -q 'KBUILD_CFLAGS += -mcpu=cortex-a75 -march=armv8-a+crc+crypto' Makefile || {
+            echo "::error::clang Cortex-A75 tuning missing from top Makefile"
+            exit 1; }
+          echo "OK Makefile -O3 + clang Cortex-A75 tuning present"
 
       - name: Build kernel
         run: |
@@ -727,6 +804,7 @@ jobs:
             - BakaSU (formerly ReSukiSU) built-in, manual hooks, pinned at `${{ env.RESUKISU_REF }}`
             - zRAM enabled (default algorithm lz4kd)
             - ROM-compatibility variant: Samsung service-facing stack and dm-verity FEC matched to the AospKSU kernel the current ROM requires; root-blocking enforcers (RKP/KDP, DEFEX, FIVE, PROCA) stay off
+            - v5: anxiety as default I/O scheduler and swap-in readahead on; -O3/Cortex-A75 compiler tuning, BORE and large dirty buffer were already in the tree and are now verified in CI
 
             ### Install (TWRP)
             1. Back up the **boot** partition in TWRP first
