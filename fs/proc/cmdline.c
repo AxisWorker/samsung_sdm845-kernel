@@ -1,11 +1,64 @@
 #include <linux/fs.h>
 #include <linux/init.h>
+#include <linux/kernel.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+
+/* Zryth: hide bootloader-state flags from /proc/cmdline. */
+static const char * const zryth_hidden_flags[] = {
+	"androidboot.verifiedbootstate=",
+	"androidboot.warranty_bit=",
+	"androidboot.flash.locked=",
+	"androidboot.veritymode=",
+};
+
+static char *zryth_cmdline_filtered(void)
+{
+	char *base, *copy, *out, *token;
+	size_t len = strlen(saved_command_line) + 1;
+
+	base = kmalloc(len, GFP_KERNEL);
+	copy = base;
+	out = kmalloc(len, GFP_KERNEL);
+	if (!base || !out) {
+		kfree(base);
+		kfree(out);
+		return NULL;
+	}
+	memcpy(base, saved_command_line, len);
+	out[0] = '\0';
+	while ((token = strsep(&copy, " ")) != NULL) {
+		bool hide = false;
+		int i;
+
+		if (!*token)
+			continue;
+		for (i = 0; i < ARRAY_SIZE(zryth_hidden_flags); i++) {
+			if (!strncmp(token, zryth_hidden_flags[i],
+				     strlen(zryth_hidden_flags[i]))) {
+				hide = true;
+				break;
+			}
+		}
+		if (hide)
+			continue;
+		if (out[0])
+			strlcat(out, " ", len);
+		strlcat(out, token, len);
+	}
+	kfree(base);
+	return out;
+}
 
 static int cmdline_proc_show(struct seq_file *m, void *v)
 {
-	seq_printf(m, "%s\n", saved_command_line);
+	char *filtered = zryth_cmdline_filtered();
+
+	seq_printf(m, "%s\n",
+		   filtered ? filtered : saved_command_line);
+	kfree(filtered);
 	return 0;
 }
 
