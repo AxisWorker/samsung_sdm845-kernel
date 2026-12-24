@@ -586,6 +586,94 @@ jobs:
           grep -q "VDD_GX_HIGH_L1\] = 845000000" drivers/clk/qcom/gpucc-sdm845.c
           echo "v8 anchors verified"
 
+      - name: Apply v9 RAM defaults (swappiness, cache pressure, zRAM, LMK)
+        run: |
+          set -euo pipefail
+          # v9 RAM-only defaults, isolated from v8. Stock Android 10
+          # on this device runs Samsung vnswap (~2.5 GB) with zram0
+          # at disksize 0, so compressed swap exists but the kernel
+          # defaults still assume a desktop-like balance. These are
+          # compile-time defaults only: every value stays runtime
+          # tunable via /proc/sys/vm/* and the LMK module params,
+          # and userspace (init/lmkd) can still override them.
+          # Ramdisk is deliberately NOT patched: the AnyKernel ZIP
+          # uses split_boot/flash_boot and leaves the Samsung stock
+          # ramdisk untouched, so zram0 sizing/swapon remains a
+          # userspace step (init script or companion app), not a
+          # boot-image change that could break boot.
+          # - vm_swappiness 60 -> 100: with compressed swap, prefer
+          #   swapping anonymous pages over dropping file cache and
+          #   over LMK kills of the foreground app.
+          # - vfs_cache_pressure 100 -> 50: keep dentry/inode cache
+          #   longer; reclaim prefers page cache.
+          # - zRAM default compressor lz4kd -> lz4: plain lz4 is
+          #   the faster, well-tested path for swap-in latency.
+          #   (No CONFIG_ZRAM_DEFAULT_COMP_ALGORITHM in this 4.9
+          #   tree; the default is default_compressor in zram_drv.c.)
+          # - LMK minfree defaults raised for cached/background
+          #   adj levels so background apps are reaped earlier,
+          #   while the foreground thresholds stay low. lmkd may
+          #   overwrite these at boot; they are the fallback.
+          # - overcommit already defaults to OVERCOMMIT_GUESS
+          #   (heuristic) in mm/util.c; verified, not changed.
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          import re, sys
+
+          def patch(path, pairs):
+              p = Path(path)
+              s = p.read_text()
+              for old, new in pairs:
+                  if new in s and old not in s:
+                      continue  # already applied (idempotent)
+                  if s.count(old) != 1:
+                      sys.exit(f"ERROR: {path}: expected exactly one {old!r}, "
+                               f"found {s.count(old)}")
+                  s = s.replace(old, new, 1)
+              p.write_text(s)
+              print(f"patched {path}")
+
+          patch("mm/vmscan.c", [
+              ("int vm_swappiness = 60;", "int vm_swappiness = 100;"),
+          ])
+          patch("fs/dcache.c", [
+              ("int sysctl_vfs_cache_pressure __read_mostly = 100;",
+               "int sysctl_vfs_cache_pressure __read_mostly = 50;"),
+          ])
+          patch("drivers/block/zram/zram_drv.c", [
+              ('static const char *default_compressor = "lz4kd";',
+               'static const char *default_compressor = "lz4";'),
+          ])
+          # LMK minfree: replace the whole default array once.
+          p = Path("drivers/staging/android/lowmemorykiller.c")
+          s = p.read_text()
+          new_block = ("static int lowmem_minfree[6] = {\n"
+                       "\t18432,\t/* 72MB */\n"
+                       "\t23040,\t/* 90MB */\n"
+                       "\t27648,\t/* 108MB */\n"
+                       "\t64512,\t/* 252MB */\n"
+                       "};")
+          if new_block not in s:
+              pat = re.compile(
+                  r"static int lowmem_minfree\[6\] = \{\n"
+                  r"\t3 \* 512,\t/\* 6MB \*/\n"
+                  r"\t2 \* 1024,\t/\* 8MB \*/\n"
+                  r"\t4 \* 1024,\t/\* 16MB \*/\n"
+                  r"\t16 \* 1024,\t/\* 64MB \*/\n"
+                  r"\};")
+              if len(pat.findall(s)) != 1:
+                  sys.exit("ERROR: lowmemorykiller.c minfree block not found once")
+              s = pat.sub(new_block, s, count=1)
+              p.write_text(s)
+          print("patched drivers/staging/android/lowmemorykiller.c")
+          PYEOF
+          grep -qx "int vm_swappiness = 100;" mm/vmscan.c
+          grep -qx "int sysctl_vfs_cache_pressure __read_mostly = 50;" fs/dcache.c
+          grep -q 'default_compressor = "lz4";' drivers/block/zram/zram_drv.c
+          grep -q "64512," drivers/staging/android/lowmemorykiller.c
+          grep -q "sysctl_overcommit_memory __read_mostly = OVERCOMMIT_GUESS" mm/util.c
+          echo "v9 RAM anchors verified"
+
       - name: Configure kernel (KSU, zRAM, ROM compatibility, LOCALVERSION)
         run: |
           set -euo pipefail
@@ -641,7 +729,7 @@ jobs:
           $CFG --disable KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
           $CFG --disable KSU_DISABLE_MANAGER
           # zRAM/RAM: already enabled in this defconfig (default
-          # algorithm "lz4kd"); restate explicitly so it is verifiable.
+          # algorithm now lz4 via the v9 default_compressor patch);
           for c in SWAP ZRAM ZSMALLOC FRONTSWAP ZPOOL \
                    CRYPTO_LZ4 CRYPTO_LZO CRYPTO_ZSTD \
                    LZ4_COMPRESS LZ4_DECOMPRESS ZSTD_COMPRESS ZSTD_DECOMPRESS \
@@ -650,7 +738,7 @@ jobs:
             $CFG --enable "$c"
           done
           if grep -rq "config ZRAM_DEFAULT_COMP_ALGORITHM" drivers/block/zram/Kconfig; then
-            $CFG --set-str ZRAM_DEFAULT_COMP_ALGORITHM "lz4kd"
+            $CFG --set-str ZRAM_DEFAULT_COMP_ALGORITHM "lz4"
           fi
           # ---- v4 ROM-compatibility fragment (AospKSU-matched) ----
           # Evidence: IKCONFIG diff between the ROM's required
@@ -1017,11 +1105,13 @@ jobs:
             ## Zryth Kernel for Galaxy S9 SM-G9600 (starqltechn)
             - Base: 4.9.337, defconfig `${{ env.DEFCONFIG }}`
             - BakaSU (formerly ReSukiSU) built-in, SuSFS v2.4.0 inline hooks, pinned at `${{ env.RESUKISU_REF }}`
-            - zRAM enabled (default algorithm lz4kd)
+            - zRAM enabled (default algorithm lz4, v9)
             - ROM-compatibility variant: Samsung service-facing stack and dm-verity FEC matched to the AospKSU kernel the current ROM requires; root-blocking enforcers (RKP/KDP, DEFEX, FIVE, PROCA) stay off
             - v5: anxiety as default I/O scheduler and swap-in readahead on
             - v6: gentle fair sleepers off, VM_MAX_READAHEAD 512 KB, bootloader-state flags filtered from /proc/cmdline; Westwood/BBR/FQ/simple_gpu_algorithm already present and verified in CI. frandom absent from this tree, not forced; clock/GPU overclock deferred
             - v7: SuSFS v2.4.0 (kernel-side backport + inline hooks, pinned) replacing manual hooks; everything else identical to the device-verified v6
+            - v8: GPU top step 710 -> 845 MHz on the existing HIGH_L1 corner; CPU unchanged
+            - v9: RAM defaults only (swappiness 100, vfs_cache_pressure 50, zRAM default compressor lz4, LMK minfree defaults raised for background levels); ramdisk untouched
 
             ### Install (TWRP)
             1. Back up the **boot** partition in TWRP first
